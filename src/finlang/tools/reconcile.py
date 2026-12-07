@@ -639,8 +639,38 @@ def _safe_reason(match: Any) -> str:
     return first[:200]
 
 
+# An action that writes the category: `category = ...` replaces it and
+# `category += ...` appends to it. The engine lower-cases field names, so match
+# any case. Mirrors `isCatAction` in ui/static/run.html.
+_CATEGORY_ACTION = re.compile(r"^\s*category\s*\+?=", re.IGNORECASE)
+
+
+def _sets_category(entry: Dict[str, Any]) -> bool:
+    """True if this audit entry's rule wrote the category.
+
+    The full trail lists each rule's actions (`set`), including an assignment
+    that left the value as it was, which `changes` records as nothing. An
+    entry without an action list (the lite trail) falls back to its recorded
+    `changes`. Mirrors `setsCat` in ui/static/run.html, so reconcile and the
+    Workbench rows tab name the same rule.
+    """
+    actions = entry.get("set")
+    if isinstance(actions, list):
+        return any(isinstance(a, str) and _CATEGORY_ACTION.match(a)
+                   for a in actions)
+    changes = entry.get("changes")
+    return isinstance(changes, dict) and "category" in changes
+
+
 def _load_audit_index(audit_path: Optional[str]) -> Tuple[Dict[int, Dict[str, str]], int]:
     """Build a row-index → {rule_name, reason} map from audit.json.
+
+    The rule named for a row is the LAST rule that wrote its category
+    (`category =` or `category +=`), not the last rule that matched it: a
+    flag-only rule that runs later did not decide the category. The reason is
+    taken from that same entry. A row whose category no rule wrote maps to
+    blanks. Every row with any audit entry is indexed, so the count is
+    unchanged by which rules set the category.
 
     Audit JSON schema (lite/full mode):
         [
@@ -676,6 +706,9 @@ def _load_audit_index(audit_path: Optional[str]) -> Tuple[Dict[int, Dict[str, st
             continue
         idx = entry.get("index")
         if not isinstance(idx, int):
+            continue
+        index.setdefault(idx, {"rule_name": "", "reason": ""})
+        if not _sets_category(entry):
             continue
         rule_name = entry.get("rule", "")
         if not isinstance(rule_name, str):
