@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import NamedTuple, List, Optional, Dict, Any, Tuple
 
@@ -688,14 +689,42 @@ def _is_cap_marker(entry: Any) -> bool:
             and "capped" in str(entry.get("message", "")).lower())
 
 
-AuditIndex = Dict[int, Dict[str, Dict[str, str]]]
+class _Rule(NamedTuple):
+    name: str
+    reason: str
+
+
+@dataclass
+class _RowWriters:
+    fields: Dict[str, _Rule]
+    flags: Dict[str, _Rule]
+    flag_value: Optional[str] = None
+
+
+AuditIndex = Dict[int, _RowWriters]
+
+
+def _record_added_flags(entry: Dict[str, Any], writers: _RowWriters, rule: _Rule) -> None:
+    """Both audit modes record actual changes. Repeated flag additions are no-ops."""
+    changes = entry.get("changes")
+    change = changes.get("flags") if isinstance(changes, dict) else None
+    if not isinstance(change, dict):
+        return
+    before, after = change.get("old"), change.get("new")
+    if not isinstance(after, str) or (before is not None and not isinstance(before, str)):
+        return
+    writers.flag_value = after
+    previous = set((before or "").split())
+    for token in after.split():
+        if token not in previous:
+            writers.flags[token] = rule
 
 
 def _load_audit_index(audit_path: Optional[str]) -> Tuple[AuditIndex, int, bool]:
     """Build a row-index → field → {rule_name, reason} map from audit.json.
 
-    For each row, each field maps to the LAST rule that wrote it (`field =`,
-    `field +=`, or `exclude`), with the reason taken from that same entry. The
+    For each row, scalar fields map to the last writer. Flags map each
+    token to the rule that actually added it, using the old/new audit values. The
     comparison then names the writer of the field that differs, so a flag-only
     rule that ran last is not named for a category disagreement, and the
     category setter is not named for a flag disagreement. Every row with any
@@ -746,32 +775,67 @@ def _load_audit_index(audit_path: Optional[str]) -> Tuple[AuditIndex, int, bool]
         idx = entry.get("index")
         if not isinstance(idx, int):
             continue
-        writers = index.setdefault(idx, {})
+        writers = index.setdefault(idx, _RowWriters({}, {}))
         rule_name = entry.get("rule", "")
         if not isinstance(rule_name, str):
             rule_name = ""
-        reason = _safe_reason(entry.get("match"))
+        rule = _Rule(rule_name, _safe_reason(entry.get("match")))
         for field in _fields_written(entry):
-            writers[field] = {"rule_name": rule_name, "reason": reason}
+            if field != "flags":
+                writers.fields[field] = rule
+        _record_added_flags(entry, writers, rule)
     return index, len(index), capped
 
 
+def _disputed_flags(local: str, external: str, audited: Optional[str]) -> List[str]:
+    """Compare tokens for attribution only. The mismatch itself uses the CSV strings."""
+    from finlang.tools.verify import _strip_injection_quote
+
+    # The writer may prefix the first flag with an apostrophe. Only undo it
+    # when the raw audit confirms its spelling, since a literal quote is legal.
+    if audited is not None and _strip_injection_quote(local) == audited:
+        local = audited
+    others = external.split()
+    present = set(others)
+    if others:
+        # The external file has no audit: either spelling of its first token
+        # could represent an escaped flag. Only attribute unambiguous omissions.
+        present.add(_strip_injection_quote(others[0]))
+    return [token for token in dict.fromkeys(local.split()) if token not in present]
+
+
 def _attribute(
-    writers: Dict[str, Dict[str, str]], differing_fields: List[str]
+    writers: Optional[_RowWriters], differing_fields: List[str],
+    finlang_row: Dict[str, str], ml_row: Dict[str, str],
 ) -> Tuple[str, str]:
-    """The rule(s) behind a disagreement: the last writer of each differing
-    field, in reconcile-field order, each named once. A differing field that
-    no rule wrote adds nothing, so a row where no rule wrote any differing
-    field gets blanks. Several writers are joined with "; ", names and
-    reasons in the same order (a lite-trail entry records no reason).
-    """
-    picked: List[Tuple[str, str]] = []
+    """Explain the differing fields, preserving the single-rule cell format."""
+    if not writers:
+        return "", ""
+
+    sources: List[Tuple[str, Optional[_Rule]]] = []
     for field in differing_fields:
-        w = writers.get(field.lower())
-        if w and (w["rule_name"], w["reason"]) not in picked:
-            picked.append((w["rule_name"], w["reason"]))
-    return ("; ".join(n for n, _ in picked if n),
-            "; ".join(r for _, r in picked if r))
+        if field.lower() != "flags":
+            sources.append((field, writers.fields.get(field.lower())))
+            continue
+
+        disputed = _disputed_flags(_resolve_field(finlang_row, field) or "",
+                                   _resolve_field(ml_row, field) or "", writers.flag_value)
+        if not disputed:
+            sources.append((field, None))
+        for token in disputed:
+            label = f"{field}[{token}]" if len(disputed) > 1 else field
+            sources.append((label, writers.flags.get(token)))
+
+    if not any(rule for _, rule in sources):
+        return "", ""
+    if len(sources) == 1:
+        rule = sources[0][1]
+        return (rule.name, rule.reason) if rule else ("", "")
+
+    names = [f"{label}: {rule.name if rule and rule.name else 'no recorded rule'}"
+             for label, rule in sources]
+    reasons = [f"{label}: {rule.reason}" for label, rule in sources if rule and rule.reason]
+    return "; ".join(names), "; ".join(reasons)
 
 
 # ---------------------------------------------------------------------------
@@ -800,9 +864,9 @@ def _compare_rows(
         - row_number: 1-indexed FinLang row number (excluding header)
         - date, amount, counterparty: contextual fields if present
         - For each reconcile field: ml_<field>, finlang_<field>
-        - finlang_rule_matched: the last rule that wrote each differing
-          field (see _attribute), if the audit index has one
-        - finlang_audit_reason: the first match condition of that rule
+        - finlang_rule_matched: the scalar field writer or the rule that
+          added each disputed FinLang flag, if recorded
+        - finlang_audit_reason: the first match condition for each named rule
     """
     mismatches: List[dict] = []
     for pos, (fl_row, ml_row) in enumerate(zip(finlang_rows, ml_rows)):
@@ -820,8 +884,7 @@ def _compare_rows(
         if audit_capped:
             rule_name, reason = ATTRIBUTION_UNAVAILABLE, ""
         else:
-            rule_name, reason = _attribute(audit_index.get(i, {}),
-                                           differing_fields)
+            rule_name, reason = _attribute(audit_index.get(i), differing_fields, fl_row, ml_row)
         mismatch = {
             "row_number": i + 1,
             "date": _resolve_field(fl_row, "date") or "",

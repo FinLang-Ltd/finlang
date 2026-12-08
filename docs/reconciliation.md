@@ -267,7 +267,9 @@ Machine-readable summary. Contains:
 
 One row per disagreement. Columns: `row_number`, `date`, `amount`, `counterparty`, `differing_fields`, `ml_<field>` and `finlang_<field>` for each reconcile field, `finlang_rule_matched`, `finlang_audit_reason`. **Rows ordered by `row_number`** — positional honesty, no severity-driven reordering.
 
-`finlang_rule_matched` names the last rule that wrote the field that differs — for the category, the rule that decided it, not a later rule that only added a flag — and `finlang_audit_reason` is that rule's first match condition. When several fields differ and different rules wrote them, each rule is named once, in `--reconcile-fields` order, separated by `; `. A blank cell means no rule wrote the differing field.
+For a category disagreement, `finlang_rule_matched` names the last rule that wrote the category. For a flags disagreement, it names the rule that added each flag present only in FinLang's output. For example, if FinLang has `LargeTxn FX` and the other system has `FX`, the report names the rule that added `LargeTxn`. Reapplying an existing flag gives its rule no new attribution. The comparison still detects a different flag order, spacing or a flag found only in the other system. Those differences alone have no attributable FinLang flag. If a leading apostrophe in the external file could be a spreadsheet escape, the report only attributes flags that are missing under either interpretation.
+
+A single attributable result uses the plain rule name. When several fields differ, the existing cell labels the rule for each field in comparison order, such as `category: Energy: Shell; flags: Large payment`. Several disputed FinLang flags are labelled individually, such as `flags[LargeTxn]` and `flags[FX]`, in output order. If only some entries have a recorded rule, the others say `no recorded rule`. If none has a recorded rule, the cell is blank. The reason column uses the same labels for available first match conditions.
 
 ### 🌐 `reconcile_report.html` *(written when `--reconcile-html` is set)*
 
