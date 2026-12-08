@@ -42,7 +42,7 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 
 > **Required after mapping/synthesis:** `date`, `amount`, `counterparty`. If missing, FinLang exits with a fatal error.
 
-> **Rule precedence:** **Last matching rule wins** for each transaction (by design for deterministic overrides).
+> FinLang runs all `--rules` files first, then the bundled packs in `--include-pack` order. The last matching rule to assign a category decides that category. Flag additions accumulate.
 
 ### Flags
 
@@ -61,7 +61,7 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 | `--strict-parse`         | Fail fast on malformed CSV / schema issues.                  |
 | `--decimal CH`           | Decimal separator for numbers (e.g., `,`).                   |
 | `--thousands CH`         | Thousands/grouping separator (e.g., `.`, space, NBSP `\u00A0`, thin NBSP `\u202F`). |
-| `--dayfirst`             | Parse dates as `DD/MM/...` instead of `MM/DD/...`.           |
+| `--dayfirst`             | Use day-first input dates. `05/01/2026` means 1 May by default or 5 January with this switch.           |
 | `--encoding NAME`        | Input file encoding (e.g., `utf-8`, `latin-1`, or `auto`).   |
 | `--date-format STR`      | Explicit strptime format for dates (e.g., `%Y-%m-%d`).       |
 | `--output-encoding NAME` | Output encoding (default UTF-8).                             |
@@ -212,8 +212,8 @@ finlang --input transactions.csv --output categorized.csv \
 **What's happening**
 
 * `transactions.csv` → raw bank export (headers mapped to canonical fields)
-* `my_rules.fin` → your personal ruleset (**last matching rule wins**)
-* `--include-pack retail,sanity` → baseline coverage + sanity checks
+* `my_rules.fin` → your personal ruleset runs first
+* `--include-pack retail,sanity` → these packs run afterwards and can replace categories set by your rules
 * `--audit audit.json --audit-mode lite` → logs changed cells (lite = changed cells only)
 * `--fastio` → faster IO with PyArrow
 
@@ -243,7 +243,7 @@ finlang-suggest --input candidates.csv --output draft_rules.fin \
 
 ### CI Validation with Fail Threshold
 
-Use `--fail-threshold` to abort processing if too many rows are dropped during normalization:
+The CLI reports how many transactions had an unreadable date or amount, including in headless mode. Blank lines do not count as transactions. Use `--fail-threshold` to set the fraction of rejected transactions that can be tolerated:
 
 ```bash
 # Fail if more than 5% of rows are dropped
@@ -263,7 +263,7 @@ This is useful in CI/CD pipelines to catch data quality issues early.
 ## 7) FAQ
 
 **Q: Which rule takes precedence?**
-A: The **last matching rule wins** for a transaction (deterministic override model). See `docs/rule_language.md`.
+A: Each matching rule applies its own actions. For a category assignment, the last matching rule to set that field wins. A later flag addition can leave the category intact. See `docs/rule_language.md`.
 
 **Q: What exit codes does FinLang return?**
 A: `0` = success, `1` = runtime error (e.g., file not found, unexpected exception during rule execution, invalid rule syntax, row-count mismatch on `--reconcile`, missing reconcile field), `2` = configuration/validation failure (e.g., `--fail-threshold` exceeded, `--strict-parse` error, missing required columns, invalid `--decimal`/`--thousands` values, no valid rules found, `--reconcile` without `--audit-mode full`, `--reconcile-html` without `--reconcile-output-dir`), `3` = post-engine check failure (`--verify` or `--verify-full` detected data mismatch, OR `--reconcile` detected categorisation disagreement).

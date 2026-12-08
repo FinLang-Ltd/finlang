@@ -32,10 +32,10 @@
           <strong>Drop a CSV here, or choose one</strong>
           <input type="file" id="input_csv" accept=".csv" required aria-label="Transactions CSV">
         </div>
+        <label for="dayfirst">Input date order</label>
+        <select id="dayfirst"><option value="">Month-first (default): 05/01/2026 = 1 May</option><option value="1">Day-first: 05/01/2026 = 5 January</option></select>
         <details id="locale">
-          <summary>My file isn't a UK/US-style CSV</summary>
-          <label for="dayfirst">Day-first dates (31/01/2026)</label>
-          <select id="dayfirst"><option value="">No</option><option value="1">Yes</option></select>
+          <summary>Number format, encoding and column mapping</summary>
           <label for="decimal">Decimal separator</label>
           <input type="text" id="decimal" placeholder="." maxlength="1">
           <label for="thousands">Thousands separator</label>
@@ -444,7 +444,7 @@ function fail(body, head){
   if (/Dropped|Missing required columns|delimiter|codec can't decode/i.test(d)) $("locale").open = true;
   if (/codec can't decode/i.test(d))
     $("banner").insertAdjacentHTML("beforeend", '<div class="note">The file isn\'t in the expected text encoding. ' +
-      "Set <b>Encoding</b> under <b>My file isn't a UK/US-style CSV</b> (for example cp1252 for older Windows exports) and run again.</div>");
+      "Set <b>Encoding</b> under <b>Number format, encoding and column mapping</b> (for example cp1252 for older Windows exports) and run again.</div>");
   setTabs([["engine output", `<pre class="log">${esc(d)}</pre>`], ["run log", logTab()]]);
   showResults();
   $("banner").focus();
@@ -517,6 +517,8 @@ function render(stopped){
     note = (note ? note + "<br>" : "") + `The audit trail stopped at its limit of ${L.capped} entries, so the rule ` +
       "behind each category isn't shown: rules that ran after the limit weren't recorded for any row. " +
       "To record more, start finlang-ui with <code>FINLANG_AUDIT_MAX</code> set higher (for example 100000).";
+  const inputNotice = flInputNotice(p.stats);
+  if (inputNotice) note = [esc(inputNotice), note].filter(Boolean).join("<br>");
   if (stopped){
     const why = flReason(stopped);
     const sErr = stopped.detail && stopped.detail.stderr;
@@ -532,9 +534,10 @@ function render(stopped){
       advice = "Row by row needs the same number of rows in both files. To compare files of different lengths, choose <b>Match on key columns</b> under How rows are paired.";
     else if (/duplicate key/i.test(why))
       advice = "Each row's key columns must be unique in both files. Add another column under How rows are paired so no two rows share a key.";
-    banner("failed", "Categorised. The comparison stopped", why, tags, advice);
+    banner("failed", "Categorised. The comparison stopped", why, tags, [esc(inputNotice), advice].filter(Boolean).join("<br>"));
   }
   // "Clean" claims a check passed; with no check run, say what happened
+  else if (ex===0 && inputNotice) banner("findings", "Categorised with input warnings", small, tags, note);
   else if (ex===0) banner("clean", (rec || p.verify_report) ? "Clean" : "Categorised", small, tags, note);
   else if (ex===3) banner("findings", "Findings — the product working, not failing", small, tags, note);
   else banner("failed", `Exit ${ex}`, small, tags, note);
@@ -984,26 +987,6 @@ $("pane").addEventListener("keydown", ev => {
   ev.preventDefault();
   showWhy(+tr.dataset.i);
 });
-function flCsvRows(text){
-  // RFC-4180 CSV parse: double-quotes protect commas AND newlines; "" is a
-  // literal quote. Whole-text scan (not line-split) so a quoted field carrying
-  // an embedded newline stays ONE field instead of splitting into phantom rows.
-  // The artefact users download is the engine's own output_csv, untouched.
-  const rows = []; let row = [], cur = "", q = false;
-  const s = String(text).replace(/\r\n?/g, "\n");
-  for (let i = 0; i < s.length; i++){
-    const ch = s[i];
-    if (q){
-      if (ch === '"'){ if (s[i+1] === '"'){ cur += '"'; i++; } else q = false; }
-      else cur += ch;
-    } else if (ch === '"'){ q = true; }
-    else if (ch === ","){ row.push(cur); cur = ""; }
-    else if (ch === "\n"){ row.push(cur); rows.push(row); row = []; cur = ""; }
-    else cur += ch;
-  }
-  if (cur !== "" || row.length){ row.push(cur); rows.push(row); }
-  return rows;
-}
 function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 </script>
 <script src="help.js"></script>

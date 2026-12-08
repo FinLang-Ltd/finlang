@@ -50,8 +50,8 @@ finlang --input transactions.csv --output categorized.csv \
 ### What’s Happening
 
 - `transactions.csv` → raw bank export (**FinLang normalizes headers automatically**).
-- `my_rules.fin` → your personal ruleset (**highest precedence**).
-- `--include-pack retail,sanity` → adds baseline coverage & sanity checks.
+- `my_rules.fin` runs first.
+- `--include-pack retail,sanity` runs the retail pack next and the sanity pack last. A later matching rule can replace an earlier category or add flags.
 - `--audit audit.json --audit-mode lite` → logs changed cells for traceability (lite = only changed cells).
 - `--fastio` → speeds up CSV IO with PyArrow.
 

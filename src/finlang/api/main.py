@@ -136,8 +136,13 @@ class HealthResponse(BaseModel):
     cli_resolved: bool
 
 
-class ProcessStats(BaseModel):
+class InputStats(BaseModel):
     rows_in: int
+    rows_dropped: int
+    input_warnings: List[str]
+
+
+class ProcessStats(InputStats):
     rows_out: int
     audit_entries: int
     duration_seconds: float
@@ -200,7 +205,7 @@ class SuggestResponse(BaseModel):
     stderr: str = ""
 
 
-class ReconcileStats(BaseModel):
+class ReconcileStats(InputStats):
     duration_seconds: float
     exit_code: int
     mismatches_found: bool
@@ -217,7 +222,7 @@ class ReconcileResponse(BaseModel):
     stderr: str = ""
 
 
-class ImpactStats(BaseModel):
+class ImpactStats(InputStats):
     duration_seconds: float
     exit_code: int
     behavioural_changes_found: bool
@@ -518,7 +523,7 @@ async def process_csv(
     fastio: bool = Form(False),
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
-    dayfirst: bool = Form(False),
+    dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
     encoding: str = Form("utf-8-sig"),
     output_encoding: str = Form("utf-8"),
     strict_parse: bool = Form(False),
@@ -576,6 +581,7 @@ async def process_csv(
             "--encoding", encoding,
             "--output-encoding", output_encoding,
             "--decimal", decimal,
+            "--_input-stats", str(d / "input_stats.json"),
             "--fail-threshold", str(fail_threshold),
             "--headless",
         ]
@@ -653,7 +659,7 @@ async def process_csv(
             verify_report=verify_report,
             verify_report_html=verify_report_html,
             stats=ProcessStats(
-                rows_in=_row_count(in_csv, encoding),
+                **json.loads((d / "input_stats.json").read_text(encoding="utf-8")),
                 rows_out=_row_count(out_csv, output_encoding),
                 audit_entries=len(audit_data) if isinstance(audit_data, list) else 0,
                 duration_seconds=round(elapsed, 4),
@@ -681,7 +687,7 @@ async def discover(
     encoding: str = Form("utf-8-sig"),
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
-    dayfirst: bool = Form(False),
+    dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
 ):
     """Find uncategorised counterparties as candidates for new rules."""
     with tempfile.TemporaryDirectory(prefix="finlang_api_disc_") as tmp:
@@ -809,7 +815,7 @@ async def reconcile(
     fastio: bool = Form(False),
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
-    dayfirst: bool = Form(False),
+    dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
     encoding: str = Form("utf-8-sig"),
     output_encoding: str = Form("utf-8"),
     strict_parse: bool = Form(False),
@@ -877,6 +883,7 @@ async def reconcile(
             "--encoding", encoding,
             "--output-encoding", output_encoding,
             "--decimal", decimal,
+            "--_input-stats", str(d / "input_stats.json"),
             "--fail-threshold", str(fail_threshold),
             "--reconcile", str(ml_csv),
             "--reconcile-fields", reconcile_fields,
@@ -976,6 +983,7 @@ async def reconcile(
             report_html=report_html,
             audit=audit_data,
             stats=ReconcileStats(
+                **json.loads((d / "input_stats.json").read_text(encoding="utf-8")),
                 duration_seconds=round(elapsed, 4),
                 exit_code=result.returncode,
                 mismatches_found=result.returncode == 3,
@@ -1001,7 +1009,7 @@ async def impact(
     fastio: bool = Form(False),
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
-    dayfirst: bool = Form(False),
+    dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
     encoding: str = Form("utf-8-sig"),
     strict_parse: bool = Form(False),
     fail_threshold: float = Form(0.01),
@@ -1056,6 +1064,7 @@ async def impact(
             "--impact-output-dir", str(impact_dir),
             "--encoding", encoding,
             "--decimal", decimal,
+            "--_input-stats", str(d / "input_stats.json"),
             "--fail-threshold", str(fail_threshold),
             "--headless",
         ]
@@ -1116,6 +1125,7 @@ async def impact(
             changes_csv=changes_csv,
             report_html=report_html,
             stats=ImpactStats(
+                **json.loads((d / "input_stats.json").read_text(encoding="utf-8")),
                 duration_seconds=round(elapsed, 4),
                 exit_code=result.returncode,
                 behavioural_changes_found=result.returncode == 3,

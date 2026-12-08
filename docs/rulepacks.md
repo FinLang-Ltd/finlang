@@ -23,17 +23,14 @@ finlang --input bank.csv --output out.csv --rules my_rules.fin --include-pack re
 
 ## 🔹 How Packs Work
 
-1. **Your rules take precedence** — Personal rules in `--rules` are applied first (highest priority).
-2. **Packs provide baseline coverage** — They catch common patterns you haven't written rules for yet.
-3. **Last rule wins** — If multiple rules match, the last one in execution order sets the category.
-4. **Flags accumulate** — All matching rules contribute flags (space-separated).
+FinLang runs the files supplied with `--rules` in command-line order, followed by the packs in `--include-pack` order. Every matching rule runs. The last one to assign a category decides that category. Flag additions accumulate.
 
 **Execution order:**
 ```
 Your rules (--rules) → Pack 1 → Pack 2 → Pack 3 ...
 ```
 
-> 💡 **Tip:** Packs set `category = "Review"` by default. This is intentional — review the matches, then update your personal rules with the correct categories.
+For example, your rule can categorise a Shell payment as `Energy`, then the `transport` pack can replace it with `Review` and add the `Fuel` flag. To give your category the final say, pass a copy of the pack file first and your own rules second, for example `--rules 02-transport.fin my_rules.fin`. Omit `transport` from `--include-pack` in that run.
 
 ---
 
@@ -66,7 +63,7 @@ Matches major UK supermarkets and retail chains.
 #### `transport` — Transport & Fuel
 Matches ride-sharing, public transport, and fuel stations.
 
-**Patterns:** `*UBER*`, `*TRAINLINE*`, `*TFL*`, `*SHELL*`, `*BP*`, `*NATIONAL*RAIL*`
+**Patterns:** `*UBER*`, `*TRAINLINE*`, `TFL*`, `*SHELL*`, `BP*`, `*NATIONAL*RAIL*`
 
 **Sets:** `category = "Review"`, `flags += "Transport"` or `flags += "Fuel"`
 
@@ -181,7 +178,7 @@ finlang --input bank.csv --output out.csv --rules combined_rules.fin
 
 1. **Start with `retail,sanity`** — Good baseline for personal finance.
 2. **Review before trusting** — Packs set `category = "Review"` intentionally.
-3. **Graduate rules to your personal file** — Once verified, copy rules to `my_rules.fin` with correct categories.
+3. **Customise verified rules** — Copy the rules you need into your own file and remove the corresponding bundled pack from `--include-pack`.
 4. **Don't over-include** — Only add packs relevant to your data.
 
 **Recommended combinations:**

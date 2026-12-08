@@ -152,15 +152,19 @@ def _row_level_rows(changed_rows) -> str:
     """Build the capped row-level table body (first _ROW_CAP rows)."""
     parts = []
     for row in changed_rows[:_ROW_CAP]:
-        old_cat = _esc(row.get("old_category", "") or "(uncategorised)")
-        new_cat = _esc(row.get("new_category", "") or "(uncategorised)")
+        outcomes = []
+        for field in ("category", "flags", "status", "memo", "exclude"):
+            before, after = row.get(f"old_{field}", ""), row.get(f"new_{field}", "")
+            if before == after or (field == "flags" and set(before.split()) == set(after.split())):
+                continue
+            outcomes.append(f"{field}: {_esc(before) or '—'} → {_esc(after) or '—'}")
         old_rule = _esc(row.get("old_rule", "") or "—")
         new_rule = _esc(row.get("new_rule", "") or "—")
         parts.append(
             f"<tr><td>{_esc(row.get('row_number', ''))}</td>"
             f'<td>{_esc(row.get("counterparty", ""))}<br>'
             f'<span class="meta">{_subline(row.get("amount", ""), row.get("date", ""))}</span></td>'
-            f"<td>{old_cat} → {new_cat}</td>"
+            f"<td>{'<br>'.join(outcomes) or 'Same outcome'}</td>"
             f"<td>{old_rule} → {new_rule}</td>"
             f"<td>{_esc(row.get('change_class', ''))}</td></tr>"
         )
@@ -219,7 +223,7 @@ def generate_html_report(result: ImpactResult, output_path: str) -> None:
         row_level_table = (
             f'<h2>Row-level changes</h2><p class="note">{cap_note}</p>'
             f"<table><thead><tr><th>#</th><th>Counterparty</th>"
-            f"<th>Category (old → new)</th><th>Rule (old → new)</th>"
+            f"<th>Changed fields (old → new)</th><th>Rule (old → new)</th>"
             f"<th>Class</th></tr></thead><tbody>"
             f"{_row_level_rows(result.changed_rows)}</tbody></table>"
         )

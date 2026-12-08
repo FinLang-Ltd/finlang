@@ -27,11 +27,11 @@ A: Start with [install.md](install.md) then [workflows.md](workflows.md).
 ## 💡 General
 
 **Q: How does FinLang decide which rule wins?**  
-A: Rules are evaluated **top‑to‑bottom**. When multiple rules match, **the last matching rule wins** for assignable fields such as `category` and `memo`.  
+A: Rules are evaluated **top‑to‑bottom**. The last matching rule to assign a field decides its value. Files supplied with `--rules` run first, followed by the packs in `--include-pack` order.
 `flags` are always **append‑only**, so multiple rules can add tags.
 
 **Q: Are rules case‑sensitive?**  
-A: No. Field names and string comparisons are **case‑insensitive**, except when explicitly quoted regex patterns are used.
+A: No. Field names and text comparisons are **case‑insensitive**. Quoted `~` patterns use `*` as a wildcard and preserve spaces inside the quotes.
 
 **Q: What happens if a rule has a syntax error?**  
 A: The parser will exit immediately with an error message identifying the rule and line number. Use `--strict-parse` during development to catch errors early.

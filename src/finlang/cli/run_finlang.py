@@ -214,7 +214,7 @@ def _combine_rules(rules_files: List[str], pack_list: List[str]) -> Optional[Pat
     """
     parts: List[str] = []
 
-    # 1) Personal rules first (highest precedence)
+    # 1) Personal rules run first, in command-line order.
     for rf in (rules_files or []):
         p = Path(rf)
         if not p.exists():
@@ -227,7 +227,7 @@ def _combine_rules(rules_files: List[str], pack_list: List[str]) -> Optional[Pat
             print(f"FATAL: Error reading rules file {p}: {e}", file=sys.stderr)
             return None
 
-    # 2) Packs (lower precedence)
+    # 2) Bundled packs run afterwards, in --include-pack order.
     for name in pack_list:
         txt = _read_pack_text(name)
         if txt is None:
@@ -589,8 +589,9 @@ def _normalize_canonical(
     total = len(df)
     dropped = int(invalid_mask.sum())
 
-    if dropped and not headless:
-        print(f"-> Dropped {dropped} row(s) with invalid date/amount")
+    if dropped:
+        print(f"-> Dropped {dropped} row(s) with invalid date/amount",
+              file=sys.stderr if headless else sys.stdout)
 
     # Apply drop rate guard logic
     # Threshold is 0 if strict_parse is True, otherwise use the specified fail_threshold
@@ -925,6 +926,8 @@ def main(args_list=None):
     ap.add_argument("--audit-mode", choices=["none", "lite", "full"],
                     default=os.environ.get("FINLANG_AUDIT_MODE", "lite"),
                     help="Audit verbosity (overrides FINLANG_AUDIT_MODE).")
+    # The API requests the parser's own counts in its private request directory.
+    ap.add_argument("--_input-stats", dest="input_stats", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--headless", action="store_true", help="Suppress console status messages")
     ap.add_argument("--fastio", action="store_true", help="Use pyarrow engine for fast CSV IO")
     ap.add_argument("--timings", action="store_true", help="Print per-stage timing breakdown")
@@ -937,7 +940,7 @@ def main(args_list=None):
     ap.add_argument("--encoding", default="utf-8-sig", help="Input file encoding (e.g. 'utf-8', 'latin-1', 'auto'). Default: utf-8-sig.")
     ap.add_argument("--decimal", default=".", help="Decimal separator for numeric fields (e.g., '.').")
     ap.add_argument("--thousands", default=None, help="Thousands separator for numeric fields (e.g., ',').")
-    ap.add_argument("--dayfirst", action="store_true", help="Parse ambiguous dates as DD/MM/YYYY (UK/EU style).")
+    ap.add_argument("--dayfirst", action="store_true", help="Read ambiguous dates day-first: 05/01/2026 means 5 January. The default is month-first (1 May).")
     ap.add_argument(
         "--reconcile-date-format",
         help=(
@@ -1229,6 +1232,8 @@ def main(args_list=None):
 
         # 4) Canonical normalization
         # Pass configuration explicitly to _normalize_canonical
+        rows_read = len(df)
+        missing_custom_memo = bool(args.map_path) and "memo" not in df.columns
         df = _normalize_canonical(
             df,
             headless=args.headless,
@@ -1254,6 +1259,7 @@ def main(args_list=None):
         # 4b) Impact analysis mode (SOL-105): one frame, two passes,
         # vectorised diff. Replaces the normal engine+write flow — an
         # analysis run, not a production run (no categorised output).
+        candidate_rules = []
         if args.impact_rules:
             log("3. Impact analysis: parsing candidate rulepack...")
             impact_combined_path = _combine_rules([args.impact_rules], [])
@@ -1263,6 +1269,21 @@ def main(args_list=None):
             if not candidate_rules:
                 print("FATAL: No valid rules found in --impact-rules file.", file=sys.stderr)
                 sys.exit(2)
+        input_warnings = []
+        if missing_custom_memo and any(
+            condition.lower().split(maxsplit=1)[:1] == ["memo"]
+            for rule in (*rules, *candidate_rules) for condition in rule["match"]
+        ):
+            message = ("A rule matches on memo, but the custom map supplies no input memo. "
+                       "Map your memo column if it should be used.")
+            input_warnings.append(message)
+            print(f"WARNING: {message}", file=sys.stderr)
+        if args.input_stats:
+            with args.input_stats.open("x", encoding="utf-8") as stats_file:
+                json.dump({"rows_in": rows_read, "rows_dropped": rows_read - len(df),
+                           "input_warnings": input_warnings}, stats_file)
+
+        if args.impact_rules:
             os.makedirs(args.impact_output_dir, exist_ok=True)
 
             from finlang.tools.impact import run_impact, format_summary

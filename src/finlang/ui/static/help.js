@@ -13,7 +13,7 @@
       "ENGINE": "The engine behind every screen. The version comes from /health. “Found” means the server located the FinLang engine in the same Python installation it runs in; every run here calls it, so the Workbench and the command line run the same code.",
     },
     "run.html": {
-      "YOUR FILE": "One CSV with a date, an amount and a counterparty column, in any order. If your columns are named differently, or dates and amounts are written the European way, open “My file isn't a UK/US-style CSV”. Next you choose the rules: a .fin file, a bundled starter pack, or the draft sitting in your Rules editor.",
+      "YOUR FILE": "One CSV with a date, an amount and a counterparty column, in any order. Choose day-first for UK dates. For different column names or number formats, open “Number format, encoding and column mapping”. Next you choose the rules: a .fin file, a bundled starter pack, or the draft sitting in your Rules editor.",
       "RULES": "Where the rules come from. A .fin file is plain text your team writes and keeps; a bundled pack is a starting point shipped with FinLang; the draft is whatever is in the Rules screen right now, autosaved in this browser, whether or not it was ever saved to a file.",
       "CHECKS": "The audit trail records why each row got its category. Full keeps the rule, the condition it matched and what it changed, and the results table needs it to show the rule under each category. Verify checks that dates, amounts and counterparties came out exactly as they went in. Comparing loads another system's categories and checks them against FinLang's, row by row or matched on key columns. Any combination is fine; testing a rule change has its own screen because the engine won't run it alongside these.",
     },

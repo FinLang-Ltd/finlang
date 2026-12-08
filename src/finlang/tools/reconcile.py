@@ -171,8 +171,8 @@ def _align_positional(
         raise ValueError(
             f"Row count mismatch: FinLang output has {len(finlang_rows)} rows, "
             f"ML output has {len(ml_rows)} rows. Positional alignment requires "
-            f"identical row counts. Use --reconcile-key for key-based alignment "
-            f"(Phase 2 feature)."
+            "identical row counts. Use --reconcile-key with columns that uniquely "
+            "identify each transaction in both files."
         )
 
 
@@ -391,10 +391,9 @@ def _build_key_index(
             examples.append(f"{key!r} on rows [{rows_str}]")
         raise ValueError(
             f"Duplicate key(s) in {source_label}: {len(duplicates)} composite "
-            f"key value(s) appear on multiple rows — safe alignment cannot "
-            f"proceed (first-match would silently degenerate to positional "
-            f"behaviour). Examples: {'; '.join(examples)}. Refine "
-            f"--reconcile-key to a unique composite (e.g. add date or amount)."
+            f"key value(s) appear on multiple rows for --reconcile-key "
+            f"{','.join(key_fields)}. Examples: {'; '.join(examples)}. "
+            "Choose columns that uniquely identify each transaction in both files."
         )
     return index
 
@@ -764,6 +763,12 @@ def _load_audit_index(audit_path: Optional[str]) -> Tuple[AuditIndex, int, bool]
     if not isinstance(audit_entries, list):
         return {}, -1, False
 
+    index, capped = index_audit_entries(audit_entries)
+    return index, len(index), capped
+
+
+def index_audit_entries(audit_entries: list) -> Tuple[AuditIndex, bool]:
+    """Index recorded field and flag writers for reconcile and impact reports."""
     index: AuditIndex = {}
     capped = False
     for entry in audit_entries:
@@ -784,7 +789,7 @@ def _load_audit_index(audit_path: Optional[str]) -> Tuple[AuditIndex, int, bool]
             if field != "flags":
                 writers.fields[field] = rule
         _record_added_flags(entry, writers, rule)
-    return index, len(index), capped
+    return index, capped
 
 
 def _disputed_flags(local: str, external: str, audited: Optional[str]) -> List[str]:
@@ -813,6 +818,7 @@ def _attribute(
         return "", ""
 
     sources: List[Tuple[str, Optional[_Rule]]] = []
+    missing_labels: Dict[str, str] = {}
     for field in differing_fields:
         if field.lower() != "flags":
             sources.append((field, writers.fields.get(field.lower())))
@@ -821,6 +827,7 @@ def _attribute(
         disputed = _disputed_flags(_resolve_field(finlang_row, field) or "",
                                    _resolve_field(ml_row, field) or "", writers.flag_value)
         if not disputed:
+            missing_labels[field] = "no FinLang-only flag identified"
             sources.append((field, None))
         for token in disputed:
             label = f"{field}[{token}]" if len(disputed) > 1 else field
@@ -832,8 +839,10 @@ def _attribute(
         rule = sources[0][1]
         return (rule.name, rule.reason) if rule else ("", "")
 
-    names = [f"{label}: {rule.name if rule and rule.name else 'no recorded rule'}"
-             for label, rule in sources]
+    names = []
+    for label, rule in sources:
+        name = rule.name if rule and rule.name else missing_labels.get(label, "no recorded rule")
+        names.append(f"{label}: {name}")
     reasons = [f"{label}: {rule.reason}" for label, rule in sources if rule and rule.reason]
     return "; ".join(names), "; ".join(reasons)
 

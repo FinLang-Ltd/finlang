@@ -181,7 +181,7 @@ finlang --input bank.csv --output out.csv --rules my_rules.fin --map my_bank.map
 ```
 
 📌 **Important:** Providing a custom map **replaces** the default bundled map entirely.  
-It does **not merge** — only the specified mappings will be used.
+Include any aliases your rules need. For example, add `"memo": ["Notes"]` if a rule reads `memo` and the bank calls the column `Notes`. FinLang warns when a custom map leaves a memo rule without an input memo.
 
 📌 **Tip:** Run with `--strict-parse` to validate header alignment early.
 

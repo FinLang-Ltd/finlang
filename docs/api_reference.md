@@ -104,6 +104,8 @@ rules; `rule_count` is always authoritative. Auth required (as `/process`).
 
 ### `POST /process`
 
+`/process`, `/impact` and `/reconcile` return the input parser's `rows_in`, `rows_dropped` and `input_warnings` in `stats`. `rows_in` counts transactions read. `rows_dropped` counts those rejected for an invalid date or amount. The parser skips blank lines.
+
 Categorise a transactions CSV. Multipart form upload.
 
 **Form fields:**
@@ -118,7 +120,7 @@ Categorise a transactions CSV. Multipart form upload.
 | `fastio` | bool | no | Use PyArrow IO |
 | `decimal` | string | no | Decimal separator (default `.`) |
 | `thousands` | string | no | Thousands separator |
-| `dayfirst` | bool | no | Parse dates as DD/MM |
+| `dayfirst` | bool | no | Month-first by default. `05/01/2026` means 1 May, or 5 January with `dayfirst=true`. |
 | `encoding` | string | no | Input encoding (default `utf-8-sig`) |
 | `output_encoding` | string | no | Output encoding (default `utf-8`) |
 | `strict_parse` | bool | no | Fail fast on malformed CSV |
@@ -138,6 +140,8 @@ Categorise a transactions CSV. Multipart form upload.
   "stats": {
     "rows_in": 5,
     "rows_out": 5,
+    "rows_dropped": 0,
+    "input_warnings": [],
     "audit_entries": 2,
     "duration_seconds": 0.0612,
     "exit_code": 0
@@ -257,6 +261,9 @@ optional self-contained HTML report, and the full audit trail.
   "report_html": null,
   "audit": [{"row": 0, "rule": "...", "changes": {...}}, ...],
   "stats": {
+    "rows_in": 15,
+    "rows_dropped": 0,
+    "input_warnings": [],
     "duration_seconds": 0.0921,
     "exit_code": 0,
     "mismatches_found": false
@@ -281,6 +288,9 @@ optional self-contained HTML report, and the full audit trail.
   "report_html": "<!doctype html>...",
   "audit": [...],
   "stats": {
+    "rows_in": 15,
+    "rows_dropped": 0,
+    "input_warnings": [],
     "duration_seconds": 0.103,
     "exit_code": 3,
     "mismatches_found": true
@@ -344,9 +354,9 @@ Rule-change impact analysis: run the same input through a **baseline** (`rules`)
     "status": "REVIEW REQUIRED",
     "amount_note": "Indicative totals — float arithmetic, not accounting-grade."
   },
-  "changes_csv": "row_number,counterparty,amount,date,memo,old_category,new_category,...,change_class\n1,...,behavioural\n",
+  "changes_csv": "row_number,counterparty,amount,date,memo,old_category,new_category,old_flags,new_flags,old_status,new_status,old_rule,new_rule,change_class,old_memo,new_memo,old_exclude,new_exclude\n1,SHELL,-15,2026-01-05,,Energy,Utilities,,,,,Energy: Shell,Utilities: Shell,behavioural,,,False,False\n",
   "report_html": null,
-  "stats": {"duration_seconds": 0.04, "exit_code": 3, "behavioural_changes_found": true},
+  "stats": {"rows_in": 6, "rows_dropped": 0, "input_warnings": [], "duration_seconds": 0.04, "exit_code": 3, "behavioural_changes_found": true},
   "stderr": ""
 }
 ```

@@ -73,13 +73,10 @@
           <div class="card" id="readback" style="display:none;margin-top:12px">
             <div class="t">What the engine understood</div>
             <div id="rb"></div>
-            <div class="hint" style="margin-top:8px">Read back from the engine's own
-              tokeniser: the same code that fires the rules produced this, so what
-              it says here is what a run does.</div>
+            <div class="hint" style="margin-top:8px">Text matching ignores case. In a <code>~</code> pattern, each
+              <code>*</code> matches any number of characters, including zero. Spaces inside the quotes count.</div>
           </div>
-          <div class="hint" style="margin-top:12px">Checked by the real engine via
-            <code>/rules/validate</code>; the Workbench has no parser of its own, so "valid here" and
-            "valid in a run" are the same fact. Drafts autosave in this browser. Rules run in file order and the
+          <div class="hint" style="margin-top:12px">The engine checks the draft via <code>/rules/validate</code>. Drafts autosave in this browser. Rules run in file order and the
             <b>last rule that sets the category decides it</b> (a rule that only adds flags doesn't), so put specific rules after general ones.</div>
         </div>
       </section>
@@ -292,20 +289,20 @@ async function check(){
    the structure comes from the engine's own parse_condition/parse_action via
    /rules/validate, so this never interprets syntax, only phrases it. ------- */
 function englishMatch(p){
-  const q = s => `<b style="color:var(--amber)">${escT(s)}</b>`;
+  const field = `<i>${escT(p.field)}</i>`;
+  const q = s => `<b style="color:var(--amber);white-space:pre-wrap">${escT(s)}</b>`;
+  const literal = s => q(JSON.stringify(s));
   if (p.op === "in" && Array.isArray(p.value))
-    return `<i>${p.field}</i> is between ${q(p.value[0])} and ${q(p.value[1])}`;
-  if (p.op === "=="){
-    return `<i>${p.field}</i> is exactly ${q(p.value)}`;
-  }
-  // op === "~": phrase by wildcard shape
+    return `${field} is between ${q(p.value[0])} and ${q(p.value[1])}`;
   const v = String(p.value);
-  const starts = v.startsWith("*"), ends = v.endsWith("*");
+  if (p.op === "==" || !v.includes("*"))
+    return `${field} is exactly ${p.field === "amount" && p.op === "==" ? q(v) : literal(v)}`;
+  if (/^\*+$/.test(v)) return `${field} matches any text`;
   const core = v.replace(/^\*/, "").replace(/\*$/, "");
-  if (starts && ends) return `<i>${p.field}</i> contains ${q(core)}`;
-  if (ends)           return `<i>${p.field}</i> starts with ${q(core)}`;
-  if (starts)         return `<i>${p.field}</i> ends with ${q(core)}`;
-  return `<i>${p.field}</i> is exactly ${q(v)} <span style="color:var(--muted)">(no wildcard: ~ without * matches exactly)</span>`;
+  if (core.includes("*")) return `${field} matches the pattern ${literal(v)}`;
+  if (v.startsWith("*") && v.endsWith("*")) return `${field} contains ${literal(core)}`;
+  if (v.startsWith("*")) return `${field} ends with ${literal(core)}`;
+  return `${field} starts with ${literal(core)}`;
 }
 function englishSet(p){
   const q = s => `<b style="color:var(--green)">${escT(s)}</b>`;

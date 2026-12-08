@@ -13,7 +13,7 @@ All definitions verified against the v0.9.2 codebase (November 2026): every flag
 | Flag | Canonical Input | Meaning | Notes |
 |-----|------------------|--------|------|
 | `--since-date` | **ISO 8601** `YYYY-MM-DD` (e.g., `2025-01-01`) | Filter records with `date >= since_date` | Implemented only for `finlang-discover`. |
-| `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | Use for UK-style `01/12/2025`. Redundant for `DD.MM.YYYY` / `YYYY-MM-DD`. |
+| `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | `05/01/2026` means 1 May by default or 5 January with this switch. |
 | `--date-format` | e.g., `"%d/%m/%Y"` | Explicit parser for custom formats | Overrides ambiguity. Prefer ISO when possible. |
 
 **Locale guidance:** One locale per run. See **[i18n Examples](i18n_examples.md)** for regional recipes.
@@ -118,9 +118,9 @@ Rule-change impact analysis: the same input runs through the baseline (`--rules`
 **Exit codes for impact analysis:**
 - `0` — no behavioural changes (attribution-only changes may exist; reported, never gating)
 - `2` — validation error (missing `--impact-output-dir`, combined with `--reconcile` or `--verify`, `--impact-output-dir` without `--impact-rules`, `--impact-html` without `--impact-rules`)
-- `3` — behavioural changes detected (any difference in category, flags, or status) — review required
+- `3` — behavioural changes detected (a difference in category, flags, status, memo or the exclusion marker) — review required
 
-Behavioural change = category/flags/status differ. Attribution-only change = same outcome via a different rule (rename, shadow) — reported in the summary and `impact_changes.csv`, never drives the exit code. Indicative amount totals use float arithmetic, not accounting-grade decimals — the disclaimer appears in the CLI summary itself.
+Behavioural change = category, flags, status, memo or the exclusion marker differs. Attribution-only change = same outcome via a different rule (rename, shadow) — reported in the summary and `impact_changes.csv`, never drives the exit code. Indicative amount totals use float arithmetic, not accounting-grade decimals — the disclaimer appears in the CLI summary itself.
 
 ---
 

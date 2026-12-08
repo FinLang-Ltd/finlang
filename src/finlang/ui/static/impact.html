@@ -27,10 +27,10 @@
         <div class="t" data-n="1">Your file</div>
         <label for="input_csv">Transactions CSV</label>
         <input type="file" id="input_csv" accept=".csv" required>
+        <label for="dayfirst">Input date order</label>
+        <select id="dayfirst"><option value="">Month-first (default): 05/01/2026 = 1 May</option><option value="1">Day-first: 05/01/2026 = 5 January</option></select>
         <details id="locale">
-          <summary>My file isn't a UK/US-style CSV</summary>
-          <label for="dayfirst">Day-first dates (31/01/2026)</label>
-          <select id="dayfirst"><option value="">No</option><option value="1">Yes</option></select>
+          <summary>Number format, encoding and column mapping</summary>
           <label for="decimal">Decimal separator</label>
           <input type="text" id="decimal" placeholder="." maxlength="1">
           <label for="thousands">Thousands separator</label>
@@ -188,13 +188,15 @@ function showResults(){
 function render(){
   const b = state.resp, s = b.summary || {};
   const changed = b.stats.behavioural_changes_found;
+  const inputNotice = flInputNotice(b.stats);
   if (changed)
     banner("findings", `${s.behavioural_changed ?? "Some"} row(s) change behaviour: review before switching`,
       `${s.rows_stable ?? "?"} of ${s.rows_compared ?? "?"} stay the same.` +
-      (s.status ? ` Status: ${s.status}.` : ""));
+      (s.status ? ` Status: ${s.status}.` : "") + (inputNotice ? ` ${inputNotice}` : ""));
   else
-    banner("clean", "No behavioural changes",
-      `${s.rows_compared ?? "?"} rows compared. Differences in which rule gets the credit, if any, are listed below and never count as a change.`);
+    banner(inputNotice ? "findings" : "clean", "No behavioural changes",
+      `${s.rows_compared ?? "?"} rows compared. Differences in which rule gets the credit, if any, are listed below and never count as a change.` +
+      (inputNotice ? ` ${inputNotice}` : ""));
 
   const tabs = [["summary", sumTab(b)]];
   if (b.changes_csv && b.changes_csv.trim()) tabs.push(["changes", csvTab(b.changes_csv)]);
@@ -217,13 +219,13 @@ function sumTab(b){
        centre: `${s.behavioural_changed || 0}`});
   // category flows: old -> new counts, straight from changes_csv
   if (b.changes_csv && b.changes_csv.trim()){
-    const L = b.changes_csv.replace(/\r/g,"").trim().split("\n").map(csvSplit);
+    const L = flCsvRows(b.changes_csv);
     const oi = L[0].indexOf("old_category"), ni = L[0].indexOf("new_category");
     if (oi >= 0 && ni >= 0){
       const flows = new Map();
       let other = 0;
       for (const r of L.slice(1)){
-        if ((r[oi] || "") === (r[ni] || "")){ other++; continue; }   // same category: flags/status/rule moved
+        if ((r[oi] || "") === (r[ni] || "")){ other++; continue; }   // another field or its writer changed
         const k = `${r[oi] || "(none)"} → ${r[ni] || "(none)"}`;
         flows.set(k, (flows.get(k) || 0) + 1);
       }
@@ -235,7 +237,7 @@ function sumTab(b){
       }
       if (other)
         h += `<div style="font-size:14px;margin:8px 0 0;color:var(--ink-2)">${other} ${other === 1 ? "row keeps" : "rows keep"} ` +
-             "the same category but change flags, status or the rule that decided it: see the changes tab.</div>";
+             "the same category. See the changes tab for the fields or rules that differ.</div>";
     }
   }
   // Everything the engine put in its summary, verbatim. Nested values (rule
@@ -257,7 +259,7 @@ function sumTab(b){
   return h;
 }
 function csvTab(csv){
-  const L = csv.replace(/\r/g,"").trim().split("\n").map(csvSplit);
+  const L = flCsvRows(csv);
   return '<div class="scroll"><table class="rows generic"><thead><tr>' +
     L[0].map(c=>`<th>${esc(c)}</th>`).join("") + "</tr></thead><tbody>" +
     L.slice(1).map(r=>"<tr>"+r.map(c=>`<td>${esc(c)}</td>`).join("")+"</tr>").join("") +
@@ -321,15 +323,6 @@ function setTabs(list){
     };
     T.appendChild(bt); P.appendChild(d);
   });
-}
-function csvSplit(line){
-  const out = []; let cur = "", q = false;
-  for (const ch of line){
-    if (ch === '"'){ q = !q; continue; }
-    if (ch === "," && !q){ out.push(cur); cur = ""; continue; }
-    cur += ch;
-  }
-  out.push(cur); return out;
 }
 function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 gate();

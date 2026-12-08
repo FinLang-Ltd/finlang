@@ -68,7 +68,7 @@ Both passes share the **same loaded, mapped, normalised frame**, each on a fresh
 
 | Change | What it means | Drives exit 3? |
 |--------|---------------|----------------|
-| **Behavioural** | Any difference in `category`, `flags`, or `status` | **Yes** |
+| **Behavioural** | Any difference in `category`, `flags`, `status`, `memo` or the `exclude` marker | **Yes** |
 | **Attribution-only** | Same outcome, a *different rule* produced it (rule renamed, reordered, or a new rule shadows an old one with identical effect) | **No** — reported prominently, never gates |
 
 Attribution-only changes are reported in the summary, the JSON, the CSV (`change_class = attribution`), and a dedicated HTML section — but they **do not** set exit code 3. A harmless rename shouldn't make CI noisy. Flags are compared by **set equality** (token order carries no meaning in the engine).
@@ -105,7 +105,9 @@ Headline counts (behavioural / attribution-only / stable + % stable), the top 5 
 Versioned schema (`"schema": "impact/1"`). Contains run metadata (finlang version, UTC timestamp, input file, both rulepack basenames **and their SHA-256 hashes**), headline counts, the full transition matrix, per-rule match deltas, flag deltas, status deltas, and the float disclaimer as `amount_note`. The **rulepack hashes tie the report to the exact rule text reviewed** — the artefact a change-approval record can reference.
 
 ### 📊 `impact_changes.csv` *(written when there are changes)*
-Row-level before/after: `row_number`, `counterparty`, `amount`, `date`, `memo`, `old_category`, `new_category`, `old_flags`, `new_flags`, `old_status`, `new_status`, `old_rule`, `new_rule`, `change_class` (`behavioural` / `attribution`). Sorted by `row_number`. This is the complete record.
+Each changed row includes its input context (`row_number`, `counterparty`, `amount`, `date` and the input `memo`), before/after values for all five fields, `old_rule`, `new_rule` and `change_class`. The trailing columns are `old_memo`, `new_memo`, `old_exclude` and `new_exclude`. A missing exclusion marker counts as false. Marking a row as excluded leaves it in the output.
+
+For a changed field, each side names the rule that assigned it. If rules appended text to that value, the report identifies the rules whose contributions differ. A later assignment replaces all earlier contributions to the field. For flags it names the rule that added each disputed token. Multiple fields or tokens are labelled individually. A blank rule cell means that side supplied no rule for the difference. When the outcome stays the same, the report names the writers whose names changed.
 
 ### 🌐 `impact_report.html` *(written with `--impact-html`)*
 Self-contained, opens offline, no JavaScript, prints to PDF — suitable for a change-approval meeting. Header carries the rulepack hashes and the float disclaimer. Status banner is **amber "REVIEW REQUIRED — N rows change behaviour"** when behavioural changes exist, **green "NO BEHAVIOURAL CHANGE"** otherwise (amber, not red — a rule change producing changes is *expected*, not an error). Headline cards, transition matrix, per-rule deltas, and a prominent attribution-only section follow. The **row-level table is capped at the first 50 rows** — enough to read the character of the change in a meeting; the complete set is always in `impact_changes.csv`. Every user-provided string is `html.escape()`-ed.
