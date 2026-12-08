@@ -20,8 +20,10 @@ Two modes:
 Completely decoupled from the engine — reads finished input/output CSVs.
 """
 
+import codecs
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -32,6 +34,7 @@ from typing import NamedTuple, List, Optional
 
 import pandas as pd
 
+from finlang.mapping.bank import amount_from_legs, load_header_map, normalize_header_map, source_headers
 from finlang.utils.dates import parse_input_date, parse_input_dates
 
 
@@ -233,10 +236,25 @@ def _fingerprint(date: str, amount: str, counterparty: str) -> str:
     return _sha16(composite)
 
 
-def _read_immutable_fields(path: str) -> List[dict]:
+_FIELD_COLUMNS = ("csv_row", "date", "amount", "counterparty", "memo", "category", "flags")
+
+
+def _field_sources(headers, header_map):
+    # Input uses the importer's mapping. Output must carry canonical field names.
+    if header_map is None:
+        sources = {name.lower(): name for name in headers}
+    else:
+        sources = source_headers(headers, header_map)
+    fields = {name: sources.get(name) for name in _FIELD_COLUMNS[1:]}
+    if header_map is not None and "amount" not in sources:
+        fields.update((leg, sources[leg]) for leg in ("debit", "credit") if leg in sources)
+    return fields
+
+
+def _read_immutable_fields(path: str, header_map=None, encoding="utf-8-sig") -> List[dict]:
     """Read date, amount, counterparty (+ memo, category, flags for context) from a CSV."""
     rows = []
-    with open(path, "r", newline="", encoding="utf-8-sig") as f:
+    with open(path, "r", newline="", encoding=encoding) as f:
         # Auto-detect delimiter (handles semicolons, tabs, pipes, etc.)
         sample = f.read(8192)
         f.seek(0)
@@ -245,44 +263,36 @@ def _read_immutable_fields(path: str) -> List[dict]:
         except csv.Error:
             dialect = "excel"  # Fall back to comma-delimited
         reader = csv.DictReader(f, dialect=dialect)
-        fieldnames_lower = {fn.lower(): fn for fn in (reader.fieldnames or [])}
-
-        # Map to canonical lowercase keys
-        date_col = fieldnames_lower.get("date", "")
-        amount_col = fieldnames_lower.get("amount", "")
-        cp_col = fieldnames_lower.get("counterparty", "")
-        memo_col = fieldnames_lower.get("memo", "")
-        cat_col = fieldnames_lower.get("category", "")
-        flags_col = fieldnames_lower.get("flags", "")
-
+        headers = reader.fieldnames or []
+        if header_map is not None and len(set(headers)) != len(headers):
+            # DictReader would otherwise discard the first payment column on a
+            # repeated header. Ask the importer's pandas reader for the exact
+            # positional labels, including suffixes already present in the file.
+            header_record = io.StringIO()
+            csv.writer(header_record).writerow(headers)
+            header_record.seek(0)
+            headers = pd.read_csv(header_record, nrows=0).columns.tolist()
+            reader.fieldnames = headers
+        sources = _field_sources(headers, header_map)
         for i, row in enumerate(reader):
-            # (x or "") guards against None values from short (ragged) rows —
-            # DictReader fills missing fields with restval None.
-            rows.append({
-                "csv_row": i + 2,  # 1-indexed, header = row 1
-                "date": (row.get(date_col) or "").strip(),
-                "amount": (row.get(amount_col) or "").strip(),
-                # Unquote symmetrically (input AND output pass through this
-                # reader) so the engine's injection guard doesn't read as a
-                # fingerprint mismatch on legitimate data.
-                "counterparty": _strip_injection_quote(
-                    (row.get(cp_col) or "").strip()).strip(),
-                "memo": (row.get(memo_col) or "").strip(),
-                "category": (row.get(cat_col) or "").strip(),
-                "flags": (row.get(flags_col) or "").strip(),
-            })
+            # DictReader pads short rows with None. Preserve original values
+            # for the independent comparison, including any debit/credit legs.
+            item = {name: (row.get(col) or "").strip() if col is not None else ""
+                    for name, col in sources.items()}
+            item["counterparty"] = _strip_injection_quote(item["counterparty"]).strip()
+            rows.append({"csv_row": i + 2, **item})
     return rows
-
-
-_FIELD_COLUMNS = ("csv_row", "date", "amount", "counterparty", "memo", "category", "flags")
 
 
 def _rows_to_df(rows: List[dict]) -> "pd.DataFrame":
     """Convert scalar-reader row dicts to the DataFrame shape used by verify."""
-    return pd.DataFrame(rows, columns=list(_FIELD_COLUMNS))
+    columns = list(_FIELD_COLUMNS)
+    if rows:
+        columns.extend(leg for leg in ("debit", "credit") if leg in rows[0])
+    return pd.DataFrame(rows, columns=columns)
 
 
-def _read_immutable_fields_df(path: str) -> Optional["pd.DataFrame"]:
+def _read_immutable_fields_df(path: str, header_map=None, encoding="utf-8-sig") -> Optional["pd.DataFrame"]:
     """Vectorised twin of _read_immutable_fields (SOL-110).
 
     Returns None on any structure the scalar reader tolerates but pandas
@@ -293,7 +303,7 @@ def _read_immutable_fields_df(path: str) -> Optional["pd.DataFrame"]:
     which matches DictReader ignoring extras under its None key.
     """
     try:
-        with open(path, "r", newline="", encoding="utf-8-sig") as f:
+        with open(path, "r", newline="", encoding=encoding) as f:
             sample = f.read(8192)
             f.seek(0)
             try:
@@ -306,7 +316,7 @@ def _read_immutable_fields_df(path: str) -> Optional["pd.DataFrame"]:
         # index_col=False stops pandas promoting columns to an index on ragged
         # long rows; surplus fields are instead truncated to the header width,
         # matching DictReader's behaviour of ignoring extras (None key).
-        kwargs = dict(dtype=str, keep_default_na=False, encoding="utf-8-sig",
+        kwargs = dict(dtype=str, keep_default_na=False, encoding=encoding,
                       engine="c", index_col=False)
         if dialect is not None:
             kwargs.update(sep=dialect.delimiter, quotechar=dialect.quotechar,
@@ -319,13 +329,11 @@ def _read_immutable_fields_df(path: str) -> Optional["pd.DataFrame"]:
             warnings.simplefilter("ignore")
             raw = pd.read_csv(path, **kwargs)
         raw = raw.fillna("")  # ragged short rows pad with NaN, DictReader pads with ""
-        # Canonical lowercase mapping, last occurrence wins (mirrors the scalar reader)
-        lower_map = {str(c).lower(): c for c in raw.columns}
+        sources = _field_sources(raw.columns, header_map)
         n = len(raw)
         df = pd.DataFrame(index=pd.RangeIndex(n))
         df["csv_row"] = range(2, n + 2)  # 1-indexed, header = row 1
-        for name in _FIELD_COLUMNS[1:]:
-            col = lower_map.get(name)
+        for name, col in sources.items():
             if col is None:
                 df[name] = [""] * n
             else:
@@ -348,6 +356,10 @@ def run_verification(
     thousands: Optional[str] = None,
     dayfirst: bool = False,
     date_format: Optional[str] = None,
+    *,
+    header_map: Optional[dict] = None,
+    input_encoding: str = "utf-8-sig",
+    output_encoding: str = "utf-8-sig",
 ) -> VerifyResult:
     """Run integrity verification on input vs output CSVs.
 
@@ -361,18 +373,28 @@ def run_verification(
         thousands: Thousands separator used by the engine (for amount normalisation).
         dayfirst: Parse ambiguous dates as DD/MM (matches engine --dayfirst flag).
         date_format: Explicit strftime format for date parsing (matches engine --date-format).
+        header_map: Bank input mapping. None selects the bundled map; a custom map replaces it.
+        input_encoding: Encoding used to read the original bank export.
+        output_encoding: Encoding used to write the engine output.
 
     Returns:
         VerifyResult namedtuple.
     """
     t0 = time.perf_counter()
 
-    df_in = _read_immutable_fields_df(input_path)
+    mapping = load_header_map() if header_map is None else normalize_header_map(header_map)
+    # UTF-8 exports can include a BOM, including when labelled simply "utf-8".
+    if codecs.lookup(input_encoding).name == "utf-8":
+        input_encoding = "utf-8-sig"
+    if codecs.lookup(output_encoding).name == "utf-8":
+        output_encoding = "utf-8-sig"
+
+    df_in = _read_immutable_fields_df(input_path, mapping, input_encoding)
     if df_in is None:
-        df_in = _rows_to_df(_read_immutable_fields(input_path))
-    df_out = _read_immutable_fields_df(output_path)
+        df_in = _rows_to_df(_read_immutable_fields(input_path, mapping, input_encoding))
+    df_out = _read_immutable_fields_df(output_path, encoding=output_encoding)
     if df_out is None:
-        df_out = _rows_to_df(_read_immutable_fields(output_path))
+        df_out = _rows_to_df(_read_immutable_fields(output_path, encoding=output_encoding))
 
     n_in, n_out = len(df_in), len(df_out)
     row_count = min(n_in, n_out)
@@ -385,8 +407,12 @@ def run_verification(
         source_dates = df_in["date"].iloc[:row_count]
         parsed = parse_input_dates(source_dates, dayfirst=dayfirst, date_format=date_format)
         d_in = parsed.astype(str).where(parsed.notna(), source_dates)
-        a_in = _map_uniques(df_in["amount"].iloc[:row_count],
-                            lambda v: _normalize_amount_string(v, decimal, thousands))
+        if "debit" in df_in or "credit" in df_in:
+            amounts = amount_from_legs(df_in.iloc[:row_count], decimal, thousands)
+            a_in = _map_uniques(amounts, _amount_2dp)
+        else:
+            a_in = _map_uniques(df_in["amount"].iloc[:row_count],
+                                lambda v: _normalize_amount_string(v, decimal, thousands))
         c_in = df_in["counterparty"].iloc[:row_count]
         d_out = df_out["date"].iloc[:row_count]
         a_out = df_out["amount"].iloc[:row_count]

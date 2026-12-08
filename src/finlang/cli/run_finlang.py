@@ -39,6 +39,7 @@ import pandas as pd
 # from dataclasses import dataclass
 from importlib import resources
 
+from finlang.mapping.bank import _to_number, amount_from_legs, apply_header_map, load_header_map, source_headers
 from finlang.utils.csv_dates import RetryDateReadWithC, read_bank_csv
 from finlang.utils.dates import parse_input_dates
 
@@ -181,28 +182,6 @@ def _read_pack_text(pack_name: str) -> Optional[str]:
         return None
 
 
-def _load_default_bank_map_text() -> str:
-    """Load default bank.map.json from package, with robust dev-folder fallback."""
-    fname = "bank.map.json"
-    # Try packaged resource first (BOM-safe)
-    try:
-        return resources.files("finlang.mapping").joinpath(fname).read_text(encoding="utf-8-sig")
-    except Exception:
-        pass
-
-    # Fallbacks
-    here = _THIS_DIR
-    candidates = [
-        here / "mapping" / fname,
-        here.parent / "mapping" / fname,
-        here.parent / "finlang" / "mapping" / fname,
-    ]
-    for p in candidates:
-        if p.exists():
-            return p.read_text(encoding="utf-8-sig")
-    return "{}"
-
-
 # --------------------------------------------------------------------------------------
 # Rules concatenation & parsing
 # --------------------------------------------------------------------------------------
@@ -318,9 +297,6 @@ def parse_fin_rules(path: str) -> List[Dict[str, Any]]:
 # Compact regex covering C0, DEL, C1, and common problem format chars (ZW*, LS, PS, BOM)
 _CONTROL_CHARS_RE = re.compile("[\x00-\x1F\x7F-\x9F\u200B-\u200D\u2028\u2029\uFEFF]")
 
-# Currency/NBSP removal
-_CURRENCY_NBSP_RE = re.compile("[£€$¥₹\u00A0\u202F]")
-
 
 def _strip_controls_series(series: pd.Series) -> pd.Series:
     s = series.fillna("").astype(str)     # ✅ fill first, then cast
@@ -328,191 +304,6 @@ def _strip_controls_series(series: pd.Series) -> pd.Series:
     if not maybe.any():
         return s
     return s.str.replace(_CONTROL_CHARS_RE, "", regex=True)
-
-def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.Series:
-    """Optimized number conversion with locale hardening (Synchronized)."""
-    # Already numeric -> done
-    if pd.api.types.is_numeric_dtype(series.dtype):
-        return pd.to_numeric(series, errors="coerce")
-
-    s = series.astype(str).str.strip()
-
-    # --- Sign normalization (always) ---
-    # Unicode minus (U+2212) -> '-'
-    s = s.str.replace('\u2212', '-', regex=False)
-
-    # Trailing minus: '123,45-' -> '-123,45'
-    trail_mask = s.str.endswith('-', na=False)
-    if trail_mask.any():
-        s = s.copy()
-        s.loc[trail_mask] = '-' + s.loc[trail_mask].str[:-1]
-
-    # Capture CR/DR indicators (case-insensitive) before stripping
-    # Ensure non-capturing groups (?:...) for compatibility/performance
-    s_upper = s.str.upper()
-    # No \b before token — handles no-space variants like 200DR (v0.7.6 fix)
-    cr_mask = s_upper.str.contains(r'(?:CR|CRED|CREDIT)\.?\s*$', regex=True, na=False)
-    dr_mask = s_upper.str.contains(r'(?:DR|DEB|DEBIT)\.?\s*$', regex=True, na=False)
-
-    # Strip CR/DR tokens (case-insensitive)
-    # Ensure non-capturing groups (?:...)
-    s = s.str.replace(r'(?i)\s*(?:CR|CRED|CREDIT)\.?\s*$', '', regex=True)
-    s = s.str.replace(r'(?i)\s*(?:DR|DEB|DEBIT)\.?\s*$', '', regex=True)
-
-    # --- Fast path: default locale and already clean numeric strings ---
-    if (decimal == "." or decimal is None) and not thousands:
-        # Updated regex to include optional scientific notation: ^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$
-        maybe_clean = s.str.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", na=False)
-        if maybe_clean.all():
-            vals = pd.to_numeric(s, errors="coerce")
-            # Apply CR/DR semantics: DR => negative, CR => positive
-            if dr_mask.any():
-                vals = vals.copy()
-                vals.loc[dr_mask] = vals.loc[dr_mask].abs() * -1
-            if cr_mask.any():
-                vals = vals.copy()
-                vals.loc[cr_mask] = vals.loc[cr_mask].abs()
-            return vals
-
-    # --- Full canonicalization tail (baseline parity) ---
-    # Accounting negatives: (123.45) -> -123.45
-    mask_accounting = s.str.startswith("(", na=False) & s.str.endswith(")", na=False)
-    if mask_accounting.any():
-        # Copy only if we didn't already copy for trailing minus
-        # Check if s is potentially a view of the original series
-        if not trail_mask.any(): # Simplified check based on previous operations
-            s = s.copy()
-        s.loc[mask_accounting] = "-" + s.loc[mask_accounting].str.slice(1, -1).str.strip()
-
-    # Thousands removal
-    if thousands:
-        s = s.str.replace(thousands, "", regex=False)
-
-    # Remove currency symbols and NBSPs (Optimized Regex)
-    s = s.str.replace(_CURRENCY_NBSP_RE, "", regex=True)
-
-    # Decimal swap (Handles localized scientific notation conversion)
-    if decimal and decimal != ".":
-        s = s.str.replace(decimal, ".", regex=False)
-
-    # pd.to_numeric handles standard scientific notation (e.g. 1.23E+5)
-    vals = pd.to_numeric(s, errors="coerce")
-
-    # Apply CR/DR semantics: DR => negative, CR => positive
-    if dr_mask.any():
-        vals = vals.copy()  # Ensure copy before modification
-        vals.loc[dr_mask] = vals.loc[dr_mask].abs() * -1
-    if cr_mask.any():
-        vals = vals.copy()  # Ensure copy before modification
-        vals.loc[cr_mask] = vals.loc[cr_mask].abs()
-    return vals
-
-
-def load_header_map(path: str) -> dict:
-    # Ensure BOM-safe reading
-    with open(path, "r", encoding="utf-8-sig") as f:
-        raw = json.load(f)
-
-    mapping: dict[str, Any] = {}
-    # (RC1a Patch): Normalize the entire map structure (keys and values) to lowercase and strip whitespace.
-    for canon, aliases in raw.items():
-        canon_l = str(canon).strip().lower()
-        if isinstance(aliases, dict):
-            norm: dict[str, Any] = {}
-            for k, v in aliases.items():
-                k_l = str(k).strip().lower()
-                if isinstance(v, list):
-                    # Ensure list items (aliases) are normalized
-                    norm[k_l] = [str(a).strip().lower() for a in v if str(a).strip()]
-                else:
-                    # Ensure values (explicit names for debit/credit) are also normalized
-                    norm[k_l] = str(v).strip().lower()
-            mapping[canon_l] = norm
-        elif isinstance(aliases, str):
-            mapping[canon_l] = [aliases.strip().lower()]
-        elif isinstance(aliases, list):
-            mapping[canon_l] = [str(a).strip().lower() for a in aliases if str(a).strip()]
-    return mapping
-
-
-def apply_header_map(df: pd.DataFrame, mapping: dict, *, headless: bool) -> pd.DataFrame:
-    """
-    Normalize DataFrame headers using the mapping file.
-    Handles standard aliases and specialized debit/credit normalization for synthesis.
-    (RC1a Watertightness Patch: Enhanced debit/credit alias support)
-    """
-    df.columns = [str(c).strip().lower() for c in df.columns]
-    used: dict[str, str] = {}
-    rename_dict: dict[str, str] = {}
-    current_columns = set(df.columns)
-
-    # Helper to manage renaming and tracking usage
-    def map_alias(canon, alias):
-        if alias in current_columns:
-            rename_dict[alias] = canon
-            used[canon] = alias
-            current_columns.remove(alias)
-            current_columns.add(canon)
-            return True
-        return False
-
-    # Phase 1: Standard aliases (including 'amount' aliases)
-    for canon, spec in mapping.items():
-        # Check if the canonical name already exists
-        if canon in current_columns:
-            continue
-            
-        cand_list: List[str] = []
-        if isinstance(spec, str):
-            cand_list = [spec]
-        elif isinstance(spec, list):
-            cand_list = spec
-        elif isinstance(spec, dict) and canon == "amount":
-            # Handle 'amount' aliases specifically
-            aliases = spec.get("aliases", [])
-            if isinstance(aliases, str): aliases = [aliases]
-            if isinstance(aliases, list): cand_list = aliases
-
-        for alias in cand_list:
-            if map_alias(canon, alias):
-                break
-
-    # Phase 2: Debit/Credit specific handling (Surgical Patch)
-    # This relies on the 'amount' specification in the map to find and normalize debit/credit columns.
-    amt_spec = mapping.get("amount")
-    if isinstance(amt_spec, dict):
-        for leg in ("debit", "credit"):
-            # If the canonical leg name already exists, skip.
-            if leg in current_columns:
-                continue
-
-            # Check configuration (normalized by load_header_map)
-            explicit_name = amt_spec.get(leg)
-            leg_aliases = amt_spec.get(f"{leg}_aliases", [])
-
-            # 1. Check if the exact name specified in the map exists in the CSV and map it
-            if isinstance(explicit_name, str) and map_alias(leg, explicit_name):
-                 continue 
-
-            # 2. If exact name didn't match or wasn't specified, check aliases.
-            if isinstance(leg_aliases, str): leg_aliases = [leg_aliases]
-            
-            if isinstance(leg_aliases, list):
-                for alias in leg_aliases:
-                    if map_alias(leg, alias):
-                        break
-
-    # Apply renames in a single batch operation
-    if rename_dict:
-        # Remove inplace=True (Pandas compatibility regression fix)
-        df = df.rename(columns=rename_dict)
-
-    if not headless and used:
-        # Sort for deterministic output
-        picks = ", ".join([f"{canon}<-{alias}" for canon, alias in sorted(used.items())])
-        print(f"-> Normalized headers via map ({picks})")
-    return df
-
 
 # --------------------------------------------------------------------------------------
 # Canonical normalization
@@ -790,11 +581,7 @@ def _read_csv_hardened(
         pd_errors = type("MockErrors", (object,), {"ParserWarning": MockParserWarning, "ParserError": MockParserError})
 
     def source_date_header(columns):
-        # Apply exactly the same alias precedence as the later data mapping.
-        original_names = pd.DataFrame([columns.tolist()], columns=columns)
-        names = apply_header_map(original_names, header_map or {}, headless=True)
-        source = names.get("date")
-        return source.iat[0] if isinstance(source, pd.Series) else None
+        return source_headers(columns, header_map or {}).get("date")
 
     is_standard_locale = (decimal in (".", None)) and (thousands is None)
     # Ensure on_bad_lines="skip" for robustness
@@ -1127,23 +914,7 @@ def main(args_list=None):
         else:
             # (RC1a Patch): Ensure default map loading uses the robust, normalizing loader logic.
             try:
-                map_text = _load_default_bank_map_text()
-                if map_text and map_text.strip():
-                     # Use a temporary file to utilize the normalization logic in load_header_map
-                     # Use utf-8-sig for writing the temp file to match load_header_map expectation
-                     tmpf_path = None
-                     try:
-                         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json", encoding="utf-8-sig") as tmpf:
-                            tmpf.write(map_text)
-                            tmpf_path = tmpf.name
-                         header_map = load_header_map(tmpf_path)
-                     finally:
-                        # Ensure cleanup of temp file
-                        if tmpf_path and os.path.exists(tmpf_path):
-                             os.remove(tmpf_path)
-                else:
-                     header_map = {}
-                     
+                header_map = load_header_map()
                 if not args.headless and header_map:
                     print("-> Loaded default mapping: bank.map.json")
             except Exception as e:
@@ -1203,17 +974,7 @@ def main(args_list=None):
             # We must use _to_number here as the data might be strings if read via hardened path.
             # Use canonical names 'debit'/'credit' and .get() for safety if only one exists.
             # ✅  Fixed — index-aligned zero Series fallback
-            debit_series  = _to_number(
-                df["debit"] if "debit" in df.columns else pd.Series(0, index=df.index),
-                decimal=args.decimal, thousands=args.thousands
-            )
-            credit_series = _to_number(
-                df["credit"] if "credit" in df.columns else pd.Series(0, index=df.index),
-                decimal=args.decimal, thousands=args.thousands
-            )
-            
-            # Calculate amount: Credit - Debit (using absolute values for safety)
-            df["amount"] = credit_series.fillna(0).abs() - debit_series.fillna(0).abs()
+            df["amount"] = amount_from_legs(df, args.decimal, args.thousands)
             if not args.headless:
                 # Logging here confirms synthesis occurred; specific column picks logged in apply_header_map
                 print("-> Synthesized 'amount' from debit/credit columns (credit - debit, abs-safe)")
@@ -1370,6 +1131,9 @@ def main(args_list=None):
                 thousands=args.thousands,
                 dayfirst=args.dayfirst,
                 date_format=args.date_format,
+                header_map=header_map or {},
+                input_encoding=input_encoding,
+                output_encoding=args.output_encoding,
             )
             if args.verify_html and args.verify_output_dir:
                 from finlang.tools.verify_html import generate_html_report as _verify_html

@@ -55,7 +55,7 @@ FinLang reads each payment independently. With month-first selected, `13/01/2026
 | `--output PATH`          | Output CSV after rule processing. (Must be writeable).       |
 | `--rules PATH [PATH ...]` | Load one or more `.fin` files in command-line order. You can repeat the flag. On v0.9.1 and earlier, list all paths after a single `--rules`. |
 | `--include-pack LIST`    | Comma-separated built-in packs to include (e.g., `retail,sanity`). See [Rule Packs](#rule-packs-quick-reference). |
-| `--map PATH`             | Custom header mapping JSON (replaces bundled map; no merge). |
+| `--map PATH`             | Custom header mapping JSON for import and verification. Replaces the bundled map. |
 | `--audit PATH`           | Write audit JSON (diff of changed cells).                    |
 | `--audit-mode MODE`      | Verbosity: `none` (fastest), `lite` (default — logs changed fields only), or `full` (includes match conditions and set actions). |
 | `--fastio`               | Use PyArrow for IO (20–40% faster).                          |

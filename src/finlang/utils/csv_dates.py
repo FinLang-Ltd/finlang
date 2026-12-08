@@ -54,6 +54,10 @@ def read_bank_csv(path, *, engine, date_header=canonical_date_header, **options)
 
     revision = _source_revision(path)
     frame = pd.read_csv(path, engine=engine, **options)
+    if not frame.columns.is_unique:
+        # Arrow can retain exact duplicates. The standard reader assigns
+        # positional suffixes before mapping, including any literal ".1" header.
+        raise RetryDateReadWithC("Duplicate bank headers require the standard column names.")
     column = date_header(frame.columns)
     if column is None:
         return frame

@@ -167,8 +167,10 @@ src/finlang/mapping/bank.map.json
 3. Maps matched columns to canonical names.  
 4. For `amount`:
    - If a header matches any in `amount.aliases` → that column is the **amount**.
-   - Else, if both `debit` and `credit` headers are present → FinLang **synthesizes** `amount`.
+   - If either `debit` or `credit` is present and there is no amount column, FinLang can calculate `amount` as absolute credit minus absolute debit. A missing leg counts as zero.
    - Else → FinLang errors (missing required columns).
+
+Verification rereads the bank file with the same map. If two headers are both `posted_date`, a map can select the second column as `posted_date.1`. If that name already exists in the file, the repeated column gets the next available suffix. Both CSV readers use this naming rule.
 
 ---
 
