@@ -42,7 +42,7 @@ These fields **must exist** after mapping (or be synthesized):
 
 | Field | Purpose | Accepted Input | Notes |
 |-------|---------|----------------|-------|
-| `date` | Transaction date | `YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY` | Use `--dayfirst` for UK/EU formats. |
+| `date` | Transaction date | `YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY` | Use `--dayfirst` for day-first files. ISO dates work with either setting. |
 | `counterparty` | Payee/vendor/merchant | Any text string | Primary matching field for rules. |
 | `amount` | Transaction value | Signed numeric (e.g., `-45.99`, `1234.56`) | Or synthesized from `debit`/`credit`. |
 

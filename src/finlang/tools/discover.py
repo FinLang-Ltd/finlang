@@ -32,6 +32,9 @@ import sys
 import os
 from typing import Tuple, Optional, Any, List
 
+from finlang.utils.csv_dates import RetryDateReadWithC, read_bank_csv
+from finlang.utils.dates import parse_input_dates
+
 # --------------------------------------------------------------------------------------
 # Data Hardening Utilities (Synchronized with run_finlang.py)
 # --------------------------------------------------------------------------------------
@@ -231,8 +234,8 @@ def _read_csv_hardened(
         class MockParserError(Exception): pass
         pd_errors = type("MockErrors", (object,), {"ParserWarning": MockParserWarning, "ParserError": MockParserError})
 
-    # Ensure on_bad_lines="skip" for robustness
-    read_kwargs = dict(encoding=encoding, on_bad_lines="skip", dtype=str)
+    # Nullable text keeps blank categories missing after Arrow conversion on pandas 2.
+    read_kwargs = dict(encoding=encoding, on_bad_lines="skip", dtype="string")
     
     # EU-friendly delimiter detection
     sep = _detect_delimiter(path, encoding=encoding)
@@ -257,7 +260,7 @@ def _read_csv_hardened(
         try:
             with warnings.catch_warnings(record=True) as w:
                 warnings.simplefilter("always", pd_errors.ParserWarning)
-                df = pd.read_csv(path, engine=engine, **read_kwargs)
+                df = read_bank_csv(path, engine=engine, **read_kwargs)
                 
                 # Strict check: Header validation
                 _validate_headers(df, strict=strict_parse, headless=headless)
@@ -272,7 +275,7 @@ def _read_csv_hardened(
                 # --- NEW BLOCK END ---
 
                 return df
-        except ImportError:
+        except (ImportError, RetryDateReadWithC):
             if engine == "pyarrow":
                 continue
         except (pd_errors.ParserError, ValueError) as e:
@@ -326,14 +329,13 @@ def discover_candidates(
         uncategorized_mask &= (~_exc.isin(("true", "1", "yes")))
 
     work_df = df[uncategorized_mask].copy()
+    # CLI inputs arrive normalized. Python callers may supply canonical CSV strings.
+    if not pd.api.types.is_datetime64_dtype(work_df[date_col]):
+        work_df[date_col] = parse_input_dates(work_df[date_col])
 
     if since_date:
         since_dt = pd.to_datetime(since_date, errors='coerce')
         if pd.notna(since_dt):
-            # Ensure date column is datetime before comparison
-            # Assumes dates are already normalized (timezone-naive) by main()
-            if not pd.api.types.is_datetime64_any_dtype(work_df[date_col]):
-                 work_df[date_col] = pd.to_datetime(work_df[date_col], errors='coerce')
             work_df = work_df[work_df[date_col] >= since_dt].copy()
 
     # Define empty DF structures for early exit
@@ -408,10 +410,9 @@ def discover_candidates(
     
     # Format dates for output (assumes datetime objects from normalization)
     if not candidates_df.empty:
-        # Ensure conversion handles potential mixed types if normalization was imperfect
-        candidates_df['sample_date'] = pd.to_datetime(candidates_df['sample_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+        candidates_df['sample_date'] = candidates_df['sample_date'].dt.strftime('%Y-%m-%d')
     if not all_candidates_df.empty:
-        all_candidates_df['last_seen_date'] = pd.to_datetime(all_candidates_df['last_seen_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+        all_candidates_df['last_seen_date'] = all_candidates_df['last_seen_date'].dt.strftime('%Y-%m-%d')
     
     # Final deterministic sort
     if not candidates_df.empty:
@@ -598,24 +599,7 @@ def main(args_list=None):
         # Numeric Normalization (using the synchronized _to_number)
         df["amount"] = _to_number(df["amount"], decimal=args.decimal, thousands=args.thousands)
 
-        # Date Normalization
-        if args.date_format:
-            df["date"] = pd.to_datetime(df["date"], format=args.date_format, errors="coerce")
-        else:
-            # Use cache=True for performance
-            df["date"] = pd.to_datetime(df["date"], errors="coerce", dayfirst=args.dayfirst, cache=True)
-
-        # Ensure deterministic, timezone-naive dates (RC1 Regression Fix)
-        dtype = df["date"].dtype
-        try:
-            from pandas import DatetimeTZDtype  # pandas >=1.0
-            is_tzaware = isinstance(dtype, DatetimeTZDtype) or (getattr(dtype, "tz", None) is not None)
-        except Exception:
-            # very old pandas fallback
-            is_tzaware = getattr(dtype, "tz", None) is not None
-
-        if is_tzaware:
-            df["date"] = df["date"].dt.tz_localize(None)
+        df["date"] = parse_input_dates(df["date"], dayfirst=args.dayfirst, date_format=args.date_format)
 
         # Drop rows where normalization failed and apply drop-rate guard (RC1 Requirement)
         total_rows = len(df)

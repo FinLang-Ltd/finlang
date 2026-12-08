@@ -120,7 +120,7 @@ Categorise a transactions CSV. Multipart form upload.
 | `fastio` | bool | no | Use PyArrow IO |
 | `decimal` | string | no | Decimal separator (default `.`) |
 | `thousands` | string | no | Thousands separator |
-| `dayfirst` | bool | no | Month-first by default. `05/01/2026` means 1 May, or 5 January with `dayfirst=true`. |
+| `dayfirst` | bool | no | Month-first by default. `05/01/2026` means 1 May, or 5 January with `dayfirst=true`. Both settings read `2026-01-05` as 5 January. |
 | `encoding` | string | no | Input encoding (default `utf-8-sig`) |
 | `output_encoding` | string | no | Output encoding (default `utf-8`) |
 | `strict_parse` | bool | no | Fail fast on malformed CSV |

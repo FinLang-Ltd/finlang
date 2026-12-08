@@ -293,7 +293,7 @@ Contributions are welcome! Before submitting a PR, please review and accept our
 | Component | Version | Validation |
 |:--|:--|:--|
 | Core Engine      | v0.8.3   | Hardening: `FINLANG_AUDIT_MAX`/`audit_max` validation; categorisation output unchanged |
-| CLI Suite        | Unreleased | 215 tests across 10 gates (daily); 7-gate full pre-release suite |
+| CLI Suite        | Unreleased | 226 tests across 10 gates (daily); 7-gate full pre-release suite |
 | FastAPI Wrapper  | Unreleased | 44 standalone integration tests + CLI/API parity contract test; `/rulepacks` + `/rules/validate`; verify mismatch on `/process` → HTTP 200 |
 | Workbench        | Unreleased | 18 UI-contract tests + 101 Playwright end-to-end tests (real browser, live server, real CLI) |
 | Discover/Suggest | v0.8.2   | 97.8% average coverage gain across 5 validation runs |

@@ -44,6 +44,8 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 
 > FinLang runs all `--rules` files first, then the bundled packs in `--include-pack` order. The last matching rule to assign a category decides that category. Flag additions accumulate.
 
+FinLang reads each payment independently. With month-first selected, `13/01/2026` counts as an invalid date. With day-first selected, it means 13 January. A clock time, a year alone or a month without a day is incomplete. Invalid dates count toward `--fail-threshold`.
+
 ### Flags
 
 | Flag                     | Description                                                  |
@@ -61,9 +63,9 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 | `--strict-parse`         | Fail fast on malformed CSV / schema issues.                  |
 | `--decimal CH`           | Decimal separator for numbers (e.g., `,`).                   |
 | `--thousands CH`         | Thousands/grouping separator (e.g., `.`, space, NBSP `\u00A0`, thin NBSP `\u202F`). |
-| `--dayfirst`             | Use day-first input dates. `05/01/2026` means 1 May by default or 5 January with this switch.           |
+| `--dayfirst`             | Use day-first input dates. `05/01/2026` means 1 May by default or 5 January with this switch. ISO dates keep their calendar date in either mode. |
 | `--encoding NAME`        | Input file encoding (e.g., `utf-8`, `latin-1`, or `auto`).   |
-| `--date-format STR`      | Explicit strptime format for dates (e.g., `%Y-%m-%d`).       |
+| `--date-format STR`      | Explicit strptime format for the input (e.g., `%d%m%y`). Takes precedence over `--dayfirst`.       |
 | `--output-encoding NAME` | Output encoding (default UTF-8).                             |
 | `--timings`              | Print basic step timings to STDERR.                          |
 | `--fail-threshold F`     | Abort if drop-rate > `F` (fraction `0.0–1.0`).               |

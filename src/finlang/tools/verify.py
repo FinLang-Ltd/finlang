@@ -32,6 +32,8 @@ from typing import NamedTuple, List, Optional
 
 import pandas as pd
 
+from finlang.utils.dates import parse_input_date, parse_input_dates
+
 
 # ---------------------------------------------------------------------------
 # Result type
@@ -172,9 +174,8 @@ def _strip_injection_quote_series(s: "pd.Series") -> "pd.Series":
 def _map_uniques(series: "pd.Series", fn) -> "pd.Series":
     """Apply a scalar normaliser once per unique value, then broadcast (SOL-110).
 
-    Keeps the scalar functions authoritative — no vectorised re-implementation
-    of amount/date semantics to drift — while collapsing per-row calls to
-    per-unique-value calls (dates and amounts repeat heavily in real ledgers).
+    Reuses the scalar function while avoiding repeated work on values that recur
+    throughout a ledger, such as amounts and fingerprint inputs.
     """
     return series.map({u: fn(u) for u in series.unique()})
 
@@ -193,25 +194,12 @@ def _amount_2dp(value: str) -> str:
 
 def _normalize_date_string(date: str, dayfirst: bool = False,
                            date_format: Optional[str] = None) -> str:
-    """Normalize a date string to ISO 8601 (YYYY-MM-DD), mirroring engine logic.
-
-    The engine uses pd.to_datetime with dayfirst/date_format, then writes
-    ISO format via to_csv. We replicate that here so input fingerprints
-    match output fingerprints even when input has DD/MM/YYYY or other formats.
-    """
+    """Normalize a single date for a day-level reconciliation identity."""
     s = date.strip()
     if not s:
         return s
-    try:
-        if date_format:
-            dt = pd.to_datetime(s, format=date_format, errors="coerce")
-        else:
-            dt = pd.to_datetime(s, errors="coerce", dayfirst=dayfirst)
-        if pd.isna(dt):
-            return s  # Unparseable — return as-is
-        return dt.strftime("%Y-%m-%d")
-    except Exception:
-        return s
+    dt = parse_input_date(s, dayfirst=dayfirst, date_format=date_format)
+    return s if pd.isna(dt) else dt.strftime("%Y-%m-%d")
 
 
 def _normalize_field(field: str, value: str, decimal: str = ".",
@@ -391,12 +379,12 @@ def run_verification(
     mismatches: List[dict] = []
 
     if row_count:
-        # Pre-normalise input columns: the engine normalises amounts (via
-        # _to_number) and dates (via pd.to_datetime) before writing output.
-        # Output columns are already in standard format (decimal '.', ISO dates).
-        # _map_uniques keeps the scalar normalisers authoritative (SOL-110).
-        d_in = _map_uniques(df_in["date"].iloc[:row_count],
-                            lambda v: _normalize_date_string(v, dayfirst, date_format))
+        # Normalize the source with the same date policy as the engine. pandas
+        # renders this datetime Series in the same ISO form as the CSV writer,
+        # retaining time and fractional seconds when present in the column.
+        source_dates = df_in["date"].iloc[:row_count]
+        parsed = parse_input_dates(source_dates, dayfirst=dayfirst, date_format=date_format)
+        d_in = parsed.astype(str).where(parsed.notna(), source_dates)
         a_in = _map_uniques(df_in["amount"].iloc[:row_count],
                             lambda v: _normalize_amount_string(v, decimal, thousands))
         c_in = df_in["counterparty"].iloc[:row_count]

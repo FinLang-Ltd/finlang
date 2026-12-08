@@ -39,6 +39,9 @@ import pandas as pd
 # from dataclasses import dataclass
 from importlib import resources
 
+from finlang.utils.csv_dates import RetryDateReadWithC, read_bank_csv
+from finlang.utils.dates import parse_input_dates
+
 # --------------------------------------------------------------------------------------
 # Data Input/Hygiene Utilities (Synchronized with discover.py)
 # --------------------------------------------------------------------------------------
@@ -538,25 +541,7 @@ def _normalize_canonical(
 
     df = df.copy()
 
-    # Date → datetime (skip if already datetime from fast path)
-    if not pd.api.types.is_datetime64_any_dtype(df["date"]):
-        if date_format:
-            df["date"] = pd.to_datetime(df["date"], format=date_format, errors="coerce")
-        else:
-            # Use cache=True for speedup
-            df["date"] = pd.to_datetime(df["date"], errors="coerce", dayfirst=dayfirst, cache=True)
-
-    # Ensure deterministic, timezone-naive dates (RC1 Regression Fix)
-    dtype = df["date"].dtype
-    try:
-        from pandas import DatetimeTZDtype  # pandas >=1.0
-        is_tzaware = isinstance(dtype, DatetimeTZDtype) or (getattr(dtype, "tz", None) is not None)
-    except Exception:
-        # very old pandas fallback
-        is_tzaware = getattr(dtype, "tz", None) is not None
-
-    if is_tzaware:
-        df["date"] = df["date"].dt.tz_localize(None)
+    df["date"] = parse_input_dates(df["date"], dayfirst=dayfirst, date_format=date_format)
 
     # Ensure string cols are clean (optimized sanitizer with fast skip)
     for col in ("counterparty", "memo", "category"):
@@ -785,6 +770,7 @@ def _read_csv_hardened(
     *,
     encoding: str = "utf-8-sig", # Ensure default is BOM-safe
     fastio: bool = False,
+    header_map: Optional[dict] = None,
     decimal: str | None = None,
     thousands: str | None = None,
     headless: bool = False,
@@ -802,6 +788,13 @@ def _read_csv_hardened(
         class MockParserWarning(Warning): pass
         class MockParserError(Exception): pass
         pd_errors = type("MockErrors", (object,), {"ParserWarning": MockParserWarning, "ParserError": MockParserError})
+
+    def source_date_header(columns):
+        # Apply exactly the same alias precedence as the later data mapping.
+        original_names = pd.DataFrame([columns.tolist()], columns=columns)
+        names = apply_header_map(original_names, header_map or {}, headless=True)
+        source = names.get("date")
+        return source.iat[0] if isinstance(source, pd.Series) else None
 
     is_standard_locale = (decimal in (".", None)) and (thousands is None)
     # Ensure on_bad_lines="skip" for robustness
@@ -829,8 +822,7 @@ def _read_csv_hardened(
             try:
                 with warnings.catch_warnings(record=True) as w:
                     warnings.simplefilter("always", pd_errors.ParserWarning)
-                    # Attempt native parse (numbers/dates inferred)
-                    df = pd.read_csv(path, engine=engine, **base_kwargs)
+                    df = read_bank_csv(path, engine=engine, date_header=source_date_header, **base_kwargs)
                 
                 # Strict check: Header validation
                 _validate_headers(df, strict=strict_parse, headless=headless)
@@ -847,7 +839,7 @@ def _read_csv_hardened(
 
                 # 3. Return successfully (Just once!)
                 return df
-            except ImportError:
+            except (ImportError, RetryDateReadWithC):
                 if engine == "pyarrow":
                     continue
             except (ValueError, pd_errors.ParserError) as e:
@@ -877,7 +869,7 @@ def _read_csv_hardened(
         try:
             with warnings.catch_warnings(record=True) as w:
                 warnings.simplefilter("always", pd_errors.ParserWarning)
-                df = pd.read_csv(path, engine=engine, **hardened_kwargs)
+                df = read_bank_csv(path, engine=engine, date_header=source_date_header, **hardened_kwargs)
                 
                 # Strict check: Header validation
                 _validate_headers(df, strict=strict_parse, headless=headless)
@@ -886,7 +878,7 @@ def _read_csv_hardened(
                 if bad_lines and not headless:
                     print(f"-> Skipped {len(bad_lines)} malformed row(s) (Hardened Parse - {engine} engine)")
                 return df
-        except ImportError:
+        except (ImportError, RetryDateReadWithC):
             if engine == "pyarrow":
                 continue
         except (ValueError, pd_errors.ParserError) as e:
@@ -1123,38 +1115,7 @@ def main(args_list=None):
             print(f"-> Parsed {len(rules)} rule(s): {preview}")
         t_rules = time.perf_counter()
 
-        # 2) Read CSV
-        log(f"2. Loading {os.path.basename(args.input)}...")
-        
-        # Handle auto encoding detection
-        input_encoding = args.encoding
-        if input_encoding.lower() == "auto":
-            input_encoding = _auto_pick_encoding(args.input, headless=args.headless)
-
-        try:
-            # Pass configuration explicitly to _read_csv_hardened
-            df = _read_csv_hardened(
-                args.input,
-                encoding=input_encoding,
-                fastio=args.fastio,
-                decimal=args.decimal,
-                thousands=args.thousands,
-                headless=args.headless,
-                strict_parse=args.strict_parse,
-            )
-        except FileNotFoundError:
-            print(f"FATAL: Input CSV file not found at '{args.input}'", file=sys.stderr)
-            sys.exit(1)
-        except ValueError as e:
-            # Catch specific errors from strict checks
-            print(f"FATAL: Failed to read CSV '{args.input}': {e}", file=sys.stderr)
-            sys.exit(2)
-        except Exception as e:
-            print(f"FATAL: Failed to read CSV '{args.input}': {type(e).__name__}: {e}", file=sys.stderr)
-            sys.exit(1)
-        t_read = time.perf_counter()
-
-        # 3) Header mapping (map file or default)
+        # Resolve the date source before CSV readers can infer a numeric or UTC value.
         header_map: Optional[dict] = None
         if getattr(args, "map_path", None):
             try:
@@ -1189,6 +1150,38 @@ def main(args_list=None):
                 if not args.headless:
                     print(f"(Warning) Failed to load or normalize default mapping: {e}. Continuing.")
                 header_map = {}
+
+        # 2) Read CSV
+        log(f"2. Loading {os.path.basename(args.input)}...")
+
+        # Handle auto encoding detection
+        input_encoding = args.encoding
+        if input_encoding.lower() == "auto":
+            input_encoding = _auto_pick_encoding(args.input, headless=args.headless)
+
+        try:
+            # Pass configuration explicitly to _read_csv_hardened
+            df = _read_csv_hardened(
+                args.input,
+                encoding=input_encoding,
+                fastio=args.fastio,
+                header_map=header_map,
+                decimal=args.decimal,
+                thousands=args.thousands,
+                headless=args.headless,
+                strict_parse=args.strict_parse,
+            )
+        except FileNotFoundError:
+            print(f"FATAL: Input CSV file not found at '{args.input}'", file=sys.stderr)
+            sys.exit(1)
+        except ValueError as e:
+            # Catch specific errors from strict checks
+            print(f"FATAL: Failed to read CSV '{args.input}': {e}", file=sys.stderr)
+            sys.exit(2)
+        except Exception as e:
+            print(f"FATAL: Failed to read CSV '{args.input}': {type(e).__name__}: {e}", file=sys.stderr)
+            sys.exit(1)
+        t_read = time.perf_counter()
 
         if header_map:
             # apply_header_map returns the modified dataframe and handles normalization

@@ -13,7 +13,7 @@ All definitions verified against the v0.9.2 codebase (November 2026): every flag
 | Flag | Canonical Input | Meaning | Notes |
 |-----|------------------|--------|------|
 | `--since-date` | **ISO 8601** `YYYY-MM-DD` (e.g., `2025-01-01`) | Filter records with `date >= since_date` | Implemented only for `finlang-discover`. |
-| `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | `05/01/2026` means 1 May by default or 5 January with this switch. |
+| `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | `05/01/2026` means 1 May by default or 5 January with this switch. ISO dates keep their calendar date in either mode. |
 | `--date-format` | e.g., `"%d/%m/%Y"` | Explicit parser for custom formats | Overrides ambiguity. Prefer ISO when possible. |
 
 **Locale guidance:** One locale per run. See **[i18n Examples](i18n_examples.md)** for regional recipes.
