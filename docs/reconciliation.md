@@ -259,12 +259,15 @@ Machine-readable summary. Contains:
 - `total_rows`, `matches`, `mismatches`, `match_rate_percent`
 - `perfect_match` — boolean (closes any rounding ambiguity around the percent)
 - `audit_entries_loaded` — count of audit entries indexed by row. Sentinel: `0` = no audit requested, `-1` = requested but unloadable, `>0` = loaded count
+- `audit_capped` — `true` when the audit trail stopped at its entry limit (`FINLANG_AUDIT_MAX`, default 5000). Rules that ran after the limit were not recorded for any row, so every mismatch row's rule column reads `rule not recorded (audit limit)` rather than naming a rule that may not have decided it
 - `duration_seconds`
 - `status` — `"PASS"` or `"REVIEW REQUIRED"`
 
 ### 📊 `reconcile_mismatches.csv` *(written when mismatches > 0)*
 
 One row per disagreement. Columns: `row_number`, `date`, `amount`, `counterparty`, `differing_fields`, `ml_<field>` and `finlang_<field>` for each reconcile field, `finlang_rule_matched`, `finlang_audit_reason`. **Rows ordered by `row_number`** — positional honesty, no severity-driven reordering.
+
+`finlang_rule_matched` names the last rule that wrote the field that differs — for the category, the rule that decided it, not a later rule that only added a flag — and `finlang_audit_reason` is that rule's first match condition. When several fields differ and different rules wrote them, each rule is named once, in `--reconcile-fields` order, separated by `; `. A blank cell means no rule wrote the differing field.
 
 ### 🌐 `reconcile_report.html` *(written when `--reconcile-html` is set)*
 

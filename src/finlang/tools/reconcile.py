@@ -80,6 +80,10 @@ class ReconcileResult(NamedTuple):
     # not_applicable, "dayfirst": bool, "ambiguous_values": int,
     # "evidence": str|None}. "assumed" means the data could not settle it.
     ml_date_convention: Optional[dict] = None
+    # True when the audit trail stopped at the engine's entry limit: rules
+    # that ran after it are missing for every row, so mismatch rows say
+    # ATTRIBUTION_UNAVAILABLE instead of naming a rule.
+    audit_capped: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -639,85 +643,135 @@ def _safe_reason(match: Any) -> str:
     return first[:200]
 
 
-# An action that writes the category: `category = ...` replaces it and
-# `category += ...` appends to it. The engine lower-cases field names, so match
-# any case. Mirrors `isCatAction` in ui/static/run.html.
-_CATEGORY_ACTION = re.compile(r"^\s*category\s*\+?=", re.IGNORECASE)
+# The field an action writes: `field = ...` replaces it and `field += ...`
+# appends to it. The engine lower-cases field names, so match any case. The
+# bare keyword `exclude` writes `exclude`. Mirrors `isCatAction` in
+# ui/static/run.html, generalised from the category to any field.
+_FIELD_ACTION = re.compile(r"^\s*(\w+)\s*\+?=")
+
+# What a mismatch row says when the audit trail stopped at its entry limit:
+# the Workbench's words for the same condition, so the two surfaces agree.
+ATTRIBUTION_UNAVAILABLE = "rule not recorded (audit limit)"
 
 
-def _sets_category(entry: Dict[str, Any]) -> bool:
-    """True if this audit entry's rule wrote the category.
+def _fields_written(entry: Dict[str, Any]) -> List[str]:
+    """The fields this audit entry's rule wrote, lower-cased, in order.
 
     The full trail lists each rule's actions (`set`), including an assignment
     that left the value as it was, which `changes` records as nothing. An
     entry without an action list (the lite trail) falls back to its recorded
-    `changes`. Mirrors `setsCat` in ui/static/run.html, so reconcile and the
-    Workbench rows tab name the same rule.
+    `changes`. Mirrors `setsCat` in ui/static/run.html, so for the category
+    reconcile and the Workbench rows tab name the same rule.
     """
     actions = entry.get("set")
     if isinstance(actions, list):
-        return any(isinstance(a, str) and _CATEGORY_ACTION.match(a)
-                   for a in actions)
+        fields: List[str] = []
+        for a in actions:
+            if not isinstance(a, str):
+                continue
+            if a.strip().lower() == "exclude":
+                fields.append("exclude")
+                continue
+            m = _FIELD_ACTION.match(a)
+            if m:
+                fields.append(m.group(1).lower())
+        return fields
     changes = entry.get("changes")
-    return isinstance(changes, dict) and "category" in changes
+    if isinstance(changes, dict):
+        return [k.lower() for k in changes if isinstance(k, str)]
+    return []
 
 
-def _load_audit_index(audit_path: Optional[str]) -> Tuple[Dict[int, Dict[str, str]], int]:
-    """Build a row-index → {rule_name, reason} map from audit.json.
+def _is_cap_marker(entry: Any) -> bool:
+    """True for the engine's {"message": "Audit log capped at N entries."}."""
+    return (isinstance(entry, dict) and "index" not in entry
+            and "capped" in str(entry.get("message", "")).lower())
 
-    The rule named for a row is the LAST rule that wrote its category
-    (`category =` or `category +=`), not the last rule that matched it: a
-    flag-only rule that runs later did not decide the category. The reason is
-    taken from that same entry. A row whose category no rule wrote maps to
-    blanks. Every row with any audit entry is indexed, so the count is
-    unchanged by which rules set the category.
+
+AuditIndex = Dict[int, Dict[str, Dict[str, str]]]
+
+
+def _load_audit_index(audit_path: Optional[str]) -> Tuple[AuditIndex, int, bool]:
+    """Build a row-index → field → {rule_name, reason} map from audit.json.
+
+    For each row, each field maps to the LAST rule that wrote it (`field =`,
+    `field +=`, or `exclude`), with the reason taken from that same entry. The
+    comparison then names the writer of the field that differs, so a flag-only
+    rule that ran last is not named for a category disagreement, and the
+    category setter is not named for a flag disagreement. Every row with any
+    audit entry is indexed, so the count does not depend on which fields its
+    rules wrote.
 
     Audit JSON schema (lite/full mode):
         [
           {"index": 0, "rule": "Energy: Shell", "changes": {...}},
           ...
+          {"message": "Audit log capped at N entries."}   # only if capped
         ]
 
     Returns:
-        Tuple of (index_dict, status_count).
+        Tuple of (index_dict, status_count, capped).
             status_count == 0  → audit_path not provided
             status_count == -1 → audit_path provided but file missing or
                                  unparseable (caller should warn)
-            status_count >  0  → number of indexed entries
+            status_count >  0  → number of rows with an audit entry
+            capped             → the trail stopped at the engine's entry
+                                 limit: rules that ran after it are missing
+                                 for every row, so no row's writer can be
+                                 vouched for (the Workbench says the same)
     """
     if not audit_path:
-        return {}, 0
+        return {}, 0, False
 
     if not os.path.exists(audit_path):
-        return {}, -1
+        return {}, -1, False
 
     try:
         with open(audit_path, "r", encoding="utf-8") as f:
             audit_entries = json.load(f)
     except (json.JSONDecodeError, OSError):
-        return {}, -1
+        return {}, -1, False
 
     if not isinstance(audit_entries, list):
-        return {}, -1
+        return {}, -1, False
 
-    index: Dict[int, Dict[str, str]] = {}
+    index: AuditIndex = {}
+    capped = False
     for entry in audit_entries:
+        if _is_cap_marker(entry):
+            capped = True
+            continue
         if not isinstance(entry, dict):
             continue
         idx = entry.get("index")
         if not isinstance(idx, int):
             continue
-        index.setdefault(idx, {"rule_name": "", "reason": ""})
-        if not _sets_category(entry):
-            continue
+        writers = index.setdefault(idx, {})
         rule_name = entry.get("rule", "")
         if not isinstance(rule_name, str):
             rule_name = ""
-        index[idx] = {
-            "rule_name": rule_name,
-            "reason": _safe_reason(entry.get("match")),
-        }
-    return index, len(index)
+        reason = _safe_reason(entry.get("match"))
+        for field in _fields_written(entry):
+            writers[field] = {"rule_name": rule_name, "reason": reason}
+    return index, len(index), capped
+
+
+def _attribute(
+    writers: Dict[str, Dict[str, str]], differing_fields: List[str]
+) -> Tuple[str, str]:
+    """The rule(s) behind a disagreement: the last writer of each differing
+    field, in reconcile-field order, each named once. A differing field that
+    no rule wrote adds nothing, so a row where no rule wrote any differing
+    field gets blanks. Several writers are joined with "; ", names and
+    reasons in the same order (a lite-trail entry records no reason).
+    """
+    picked: List[Tuple[str, str]] = []
+    for field in differing_fields:
+        w = writers.get(field.lower())
+        if w and (w["rule_name"], w["reason"]) not in picked:
+            picked.append((w["rule_name"], w["reason"]))
+    return ("; ".join(n for n, _ in picked if n),
+            "; ".join(r for _, r in picked if r))
 
 
 # ---------------------------------------------------------------------------
@@ -728,8 +782,9 @@ def _compare_rows(
     finlang_rows: List[Dict[str, str]],
     ml_rows: List[Dict[str, str]],
     reconcile_fields: List[str],
-    audit_index: Dict[int, Dict[str, str]],
+    audit_index: AuditIndex,
     row_indices: Optional[List[int]] = None,
+    audit_capped: bool = False,
 ) -> List[dict]:
     """Compare aligned rows field-by-field on the reconcile fields.
 
@@ -738,13 +793,16 @@ def _compare_rows(
             pair (key mode passes these so row_number and audit linkage
             reference the FinLang file, not the aligned position). None =
             positional mode, where position IS the index.
+        audit_capped: the audit trail stopped at its entry limit, so every
+            row's rule columns say ATTRIBUTION_UNAVAILABLE.
 
     Returns a list of mismatch dicts. Each mismatch contains:
         - row_number: 1-indexed FinLang row number (excluding header)
         - date, amount, counterparty: contextual fields if present
         - For each reconcile field: ml_<field>, finlang_<field>
-        - finlang_rule_matched: from audit_index if available
-        - finlang_audit_reason: from audit_index if available
+        - finlang_rule_matched: the last rule that wrote each differing
+          field (see _attribute), if the audit index has one
+        - finlang_audit_reason: the first match condition of that rule
     """
     mismatches: List[dict] = []
     for pos, (fl_row, ml_row) in enumerate(zip(finlang_rows, ml_rows)):
@@ -759,7 +817,11 @@ def _compare_rows(
         if not differing_fields:
             continue
 
-        audit_info = audit_index.get(i, {})
+        if audit_capped:
+            rule_name, reason = ATTRIBUTION_UNAVAILABLE, ""
+        else:
+            rule_name, reason = _attribute(audit_index.get(i, {}),
+                                           differing_fields)
         mismatch = {
             "row_number": i + 1,
             "date": _resolve_field(fl_row, "date") or "",
@@ -767,8 +829,8 @@ def _compare_rows(
             "counterparty": _resolve_field(fl_row, "counterparty") or "",
             "memo": _resolve_field(fl_row, "memo") or "",
             "differing_fields": ",".join(differing_fields),
-            "finlang_rule_matched": audit_info.get("rule_name", ""),
-            "finlang_audit_reason": audit_info.get("reason", ""),
+            "finlang_rule_matched": rule_name,
+            "finlang_audit_reason": reason,
         }
         for field in reconcile_fields:
             mismatch[f"ml_{field}"] = _resolve_field(ml_row, field) or ""
@@ -909,11 +971,19 @@ def run_reconciliation(
                 f"for key-based alignment.{artefact_note}"
             )
 
-    audit_index, audit_count = _load_audit_index(audit_path)
+    audit_index, audit_count, audit_capped = _load_audit_index(audit_path)
     if audit_count == -1 and not headless:
         print(
             f"WARN: --reconcile audit linkage requested but '{audit_path}' "
             f"could not be loaded. Mismatches will lack rule attribution.",
+            file=sys.stderr,
+        )
+    if audit_capped and not headless:
+        print(
+            "WARN: the audit trail stopped at its entry limit, so rules that "
+            "ran after it were not recorded. Mismatches say "
+            f"'{ATTRIBUTION_UNAVAILABLE}'. Set FINLANG_AUDIT_MAX higher to "
+            "record them all.",
             file=sys.stderr,
         )
 
@@ -937,11 +1007,13 @@ def run_reconciliation(
             finlang_rows, ml_rows, key_fields,
             ml_dayfirst=ml_dayfirst, ml_date_format=ml_date_format)
         mismatches = _compare_rows(
-            fl_matched, ml_matched, fields, audit_index, row_indices=fl_indices)
+            fl_matched, ml_matched, fields, audit_index, row_indices=fl_indices,
+            audit_capped=audit_capped)
         rows_compared = len(fl_matched)
         alignment_mode = "key:" + ",".join(key_fields)
     else:
-        mismatches = _compare_rows(finlang_rows, ml_rows, fields, audit_index)
+        mismatches = _compare_rows(finlang_rows, ml_rows, fields, audit_index,
+                                   audit_capped=audit_capped)
         rows_compared = len(finlang_rows)
         alignment_mode = "positional"
 
@@ -968,6 +1040,7 @@ def run_reconciliation(
         orphans_finlang=tuple(orphans_finlang),
         orphans_ml=tuple(orphans_ml),
         ml_date_convention=date_decision,
+        audit_capped=audit_capped,
     )
 
     if not headless:
@@ -1070,6 +1143,7 @@ def _write_report_json(result: ReconcileResult, output_dir: str) -> None:
         "match_rate_percent": match_rate,
         "perfect_match": result.success,  # closes 99.998% rounding ambiguity
         "audit_entries_loaded": result.audit_entries_loaded,
+        "audit_capped": result.audit_capped,
         # States how the ML side's date convention was decided, so a reader of
         # this artefact can see whether it was proven by the data ("inferred"),
         # supplied by the operator ("explicit"), or defaulted because every

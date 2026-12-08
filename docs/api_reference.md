@@ -250,6 +250,7 @@ optional self-contained HTML report, and the full audit trail.
     "alignment_mode": "positional",
     "reconcile_fields": ["category"],
     "audit_entries_loaded": 15,
+    "audit_capped": false,
     "duration_seconds": 0.087
   },
   "mismatches_csv": "",
