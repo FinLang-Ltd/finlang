@@ -95,7 +95,7 @@ rule "Flag all groceries" {
 
 FinLang validates the complete rule file before processing transactions. Each rule needs both a condition and an action. Comments beginning with `#` or `//` end at the newline. Inside quoted text, comment markers and braces are literal characters.
 
-Each rule has two blocks:
+Write the two blocks in this order. `match:` must come before `set:`. FinLang rejects a reversed rule before processing any transactions.
 - `match:` → defines which transactions the rule applies to
 - `set:` → defines what to change when the rule applies
 
