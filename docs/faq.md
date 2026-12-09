@@ -57,7 +57,7 @@ A: No. Mapping keys and CSV headers are matched case‑insensitively.
 A: FinLang defaults to `utf‑8‑sig`. If your file contains special characters, use `--encoding auto` to automatically detect the correct one.
 
 **Q: What does `exclude` do?**  
-A: In v0.6.4 it’s **informational only**. You can set it in rules as a marker (e.g., `exclude = true`), but FinLang does not skip or drop rows yet. Future releases may make it functional.
+A: It marks a row as out of scope without removing it. Set it in a rule with `exclude` or `exclude = true` (`exclude = false` clears it; later rules can change it). The row stays in the output with `exclude` = `True`, so you can filter it downstream. **Discover** skips excluded rows by default (`--include-excluded` brings them back), and **Test a change** counts a change to `exclude` as a behavioural change. See [rule_language.md](rule_language.md#-exclude-boolean-marker).
 
 ---
 

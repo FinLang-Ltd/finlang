@@ -17,8 +17,9 @@ Only one job can write to a report directory at a time. Concurrent jobs can use 
 
 **I want to…**
 - [Understand when reconcile fits my workflow](#-when-to-use) → Bidirectional When / When NOT
+- [Choose how rows are paired](#choose-how-rows-are-paired) → three options, required columns, duplicate transactions
 - [Walk through a working example](#-worked-example-the-cayman-scenario) → 15-row Cayman demo
-- [Try other flag combinations](#-variations) → Minimal, JSON-only, multi-field, verify+reconcile
+- [Try other flag combinations](#️-variations) → Minimal, JSON-only, multi-field, verify+reconcile
 - [Read the report artefacts](#-output-anatomy) → JSON, CSV, HTML breakdown
 - [Wire reconciliation into CI/CD](workflows.md#-reconciliation-workflow) → Pattern in workflows.md
 
@@ -40,6 +41,52 @@ Only one job can write to a report directory at a time. Concurrent jobs can use 
 - **You can't enable `--audit --audit-mode full`.** Reconcile refuses to run without it. The whole point is rule-attributed mismatches; without audit linkage there's no rule names on the disagreements.
 - **Your two CSVs have different row counts and you're in positional mode.** Positional alignment requires identical row counts — a row-count mismatch exits with code 1, not 3 (structural problem, not a categorisation disagreement). Switch to `--reconcile-key date,amount,counterparty`: rows match by content, row counts may differ, and unmatched rows on either side are reported as orphans.
 - **You want a "score" of which side is right.** Reconcile reports disagreements; it does not score them or judge. A human reads the mismatches CSV and decides.
+
+---
+
+## Choose how rows are paired
+
+**Reconciliation compares categories by default. Pairing decides which transactions are compared.** The Workbench offers three choices; the CLI exposes the same behaviour through the flags below.
+
+| Workbench option | Pairing and checks | Row counts | CLI alignment flags |
+|---|---|---|---|
+| **Row by row** (default) | Row 1 with row 1, row 2 with row 2. Categories are compared by default; the same transactions in the same order are assumed. Dates, amounts and counterparties are not checked. | Must be equal | Neither alignment flag |
+| **Row by row, checking each pair is the same transaction** | Still pairs by row position. First checks your chosen columns at every position; any difference stops the comparison before categories are compared. Rows are not rearranged. | Must be equal | `--reconcile-identity-fields date,amount,counterparty` |
+| **Match on key columns** | Finds the matching transaction anywhere in the other file using your chosen columns, then compares categories. Rows present in only one file are listed separately. Duplicate keys within either file stop the entire comparison. | Can differ | `--reconcile-key date,amount,counterparty` |
+
+### Same category does not establish the same transaction
+
+Suppose both files have equal row counts, with these values at row 1:
+
+| File | Date | Amount | Counterparty | Category |
+|---|---|---|---|---|
+| FinLang output | 2026-11-01 | 50.00 | Tesco | Groceries |
+| Other system's output | 2026-11-01 | 85.00 | M&S | Groceries |
+
+- **Row by row:** category agreement at row 1. The different amount and counterparty are not checked.
+- **Checking each pair**, with `date,amount,counterparty`: stops because amount and counterparty differ.
+- **Key matching**, with those same columns: searches for Tesco, 50.00, 2026-11-01 elsewhere in the other file. If found, those rows' categories are compared; otherwise the Tesco transaction is listed as present only in FinLang's output.
+
+### Required columns and column order
+
+For the Workbench and the CLI's default category comparison, the other system's file needs `category` in every option. Basic row-by-row comparison needs only that column in their file. Checking each pair and key matching also require every chosen column in **both outputs**, under the same names (ignoring case).
+
+The Workbench's starting selection is `date,amount,counterparty` for both checking and key matching; you can change it. On the CLI, explicitly supply the fields to the chosen alignment flag. These identify or check the transaction pair; the category is compared afterwards. The CLI can also compare other outcome fields using `--reconcile-fields`, which defaults to `category` and requires each comparison field in both outputs.
+
+**Column order never matters.** Headers are found by name. Row order matters for the first two options; only key matching searches across row positions. Matching normalises amounts numerically, dates as dates and other fields as text ignoring case and surrounding whitespace. Categories are case-sensitive after trimming surrounding whitespace. See the [CLI usage](#️-cli-usage) section for date conventions and the full normalisation contract.
+
+### Duplicate transactions in key mode
+
+**Two Tesco transactions for the same amount on the same day share the key `date,amount,counterparty`.** If either output contains both, key matching stops the entire comparison with a duplicate-key error (exit `1`), even if the other file also contains both. It cannot establish a unique pairing from those values, and does not choose the first row or fall back to row order.
+
+Add a column that distinguishes the transactions and is present with corresponding values in both outputs:
+
+- A shared unique transaction ID, if both outputs carry one.
+- `memo` or another reference, if its values distinguish the two transactions and agree across the files. For example, use `--reconcile-key date,amount,counterparty,memo` when that combination is unique.
+
+If no shared column distinguishes them, key mode cannot pair them uniquely. Options 1 and 2 still require the same rows in the same order; option 2 checks only the chosen values and cannot detect a swap between two transactions whose check values are identical.
+
+**A blank or unreadable key value also stops the comparison** (exit `1`). The error says which file (FinLang's output or the other system's) and which row: a transaction without a usable key cannot be paired, so FinLang does not guess.
 
 ---
 
@@ -238,9 +285,9 @@ Whichever path ran, the decision is recorded in `reconcile_report.json` under `m
 >
 > **Mitigation:** set `--reconcile-identity-fields date,amount,counterparty`. The identity guard checks those fields positionally before any comparison and refuses to report (exit 1, with a row-level failure artefact) when row order has drifted. Or switch to `--reconcile-key` — key-based alignment removes the row-order dependency entirely: rows match by content, so a reordering ML pipeline reconciles cleanly.
 
-**Field canonicalisation contract** (applies to both `--reconcile-identity-fields` comparison and `--reconcile-key` key construction): `amount` values compare numerically after the engine's amount normalisation (`-10.00` matches `-10.0`, CR/DR suffixes and parens handled); `date` values compare after ISO-8601 normalisation; all other fields compare case-insensitively with whitespace trimmed, and *(v0.8.1)* tolerate the CSV formula-injection guard — a leading `'` the engine added at write time (before `=` `+` `-` `@` or tab) is stripped symmetrically on both sides before comparison, so an engine-written FinLang row matches the same transaction in a raw ML file. Raw values — exactly as the files contain them — are what land in the artefacts.
+**Field canonicalisation contract** (applies to both `--reconcile-identity-fields` comparison and `--reconcile-key` key construction): `amount` values compare numerically after the engine's amount normalisation (`-10.00` matches `-10.0`, CR/DR suffixes and parens handled); `date` values compare after ISO-8601 normalisation; all other fields compare case-insensitively with whitespace trimmed, and *(v0.8.1)* tolerate the CSV formula-injection guard — a leading `'` the engine added at write time (before `=` `+` `-` `@` or tab) is removed from FinLang's values before comparison (the other system's values are used as given), so an engine-written FinLang row matches the same transaction in a raw ML file. Raw values — exactly as the files contain them — are what land in the artefacts.
 
-**Choosing a key:** the composite key must be unique per row on both sides. Duplicate keys are a hard error (exit 1) rather than a silent first-match, because first-match alignment quietly degenerates into positional behaviour — the exact failure mode key alignment exists to remove. If `date,amount,counterparty` collides (two identical transactions on the same day), add `memo` or use a transaction-ID column if your data carries one.
+**Choosing a key:** the composite key must be unique per row within each output. Duplicate keys stop the entire comparison (exit `1`). See [Duplicate transactions in key mode](#duplicate-transactions-in-key-mode) for the two-Tesco-transactions example and how to choose a distinguishing column shared by both outputs.
 
 > **HTML report in key mode:** orphan detail currently lives in the CLI summary, JSON counts, and the two orphan CSVs. The HTML report renders the field-mismatch table and flips to REVIEW REQUIRED whenever orphans exist; a dedicated orphans section in the HTML is pending visual-contract approval.
 
@@ -298,7 +345,7 @@ When `--reconcile-identity-fields` is set and rows misalign, these replace the n
 | Code | Meaning |
 |------|---------|
 | `0` | Engine succeeded AND all post-engine checks passed (verify, reconcile). |
-| `1` | Structural error — file not found, permission denied, parse error, row-count mismatch (positional mode), reconcile/key field absent from one side, missing ML file, **identity-guard failure** (`--reconcile-identity-fields` rows misaligned), **duplicate keys** (`--reconcile-key`, either side). |
+| `1` | Structural error — file not found, permission denied, parse error, row-count mismatch (positional mode), reconcile/key field absent from one side, missing ML file, **identity-guard failure** (`--reconcile-identity-fields` rows misaligned), **duplicate keys** (`--reconcile-key`, either side), **blank or unreadable key value** (`--reconcile-key`, either side). |
 | `2` | Validation error — e.g. `--reconcile` without `--audit-mode full`, `--reconcile-html` without `--reconcile-output-dir`, empty `--reconcile-fields`/`--reconcile-identity-fields`/`--reconcile-key`, alignment flags without `--reconcile`, `--reconcile-key` together with `--reconcile-identity-fields`. |
 | `3` | Post-engine check failure — verification mismatch, reconciliation mismatch, and/or **orphan rows in key mode** (an unreconciled row is a disagreement by definition). **CI/CD should treat this as "review needed."** Not "the data is broken" (that's exit 1) and not "configuration is wrong" (exit 2). |
 

@@ -3,7 +3,7 @@
 > **Status:** Commercial  
 > **Version:** 1.0.0  
 > **Total Rules:** 101\
-> **Last tested:** v0.7.2
+> **Last tested:** v0.9.3
 
 The Banking Pack provides a deterministic logic layer for normalizing global and UK banking data. It consists of three specialized rule files.
 
