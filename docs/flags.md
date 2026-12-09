@@ -4,7 +4,7 @@
 > **Last verified:** v0.9.2
 
 This page defines the **single source of truth** for CLI flags and their **expected input formats**.
-All definitions verified against the v0.9.2 codebase (November 2026): every flag in `finlang --help` is listed here, and `--rules`, the only flag whose behaviour changed since v0.9.1, matches its help text.
+These definitions cover the 0.9.3 candidate.
 
 ---
 
@@ -29,6 +29,8 @@ Six-digit dates use `MMDDYY` by default and `DDMMYY` with `--dayfirst`. An Engli
 | `--decimal` | `.` or `,` | Decimal character | EU often uses `,` (comma). |
 | `--thousands` | `,` `.` `'` or space (`' '`) | Thousands separator | Switzerland commonly uses **apostrophe `'`**. |
 | `--encoding` | `utf-8-sig` *(default)*, `auto`, `utf-8`, `latin-1`, … | CSV text encoding | `auto` safely detects UTF-8 / Latin-1 in most cases. |
+| `--input-safe-text` | boolean | Read a spreadsheet-protected FinLang export | Categorise reads raw bank text by default. Discover normally reads protected output. Use `--no-input-safe-text` for raw Discover input. |
+| `--output-text-format` | `legacy` (default) or `reversible` | Select how spreadsheet-protected text is written | Use `reversible` when saving an export for another FinLang run. |
 | `--output-encoding` | `utf-8` *(default)* or any valid codec | Output CSV encoding | Use when downstream tools require a specific codec. |
 | `--verify` | *(flag, no value)* | Fast SHA-256 integrity check | Post-engine fingerprint comparison on immutable fields. See [verify.md](verify.md). |
 | `--verify-full` | *(flag, no value)* | Full integrity check | Fingerprint + field-by-field comparison. See [verify.md](verify.md). |
@@ -155,6 +157,7 @@ Behavioural change = category, flags, status, memo or the exclusion marker diffe
 | `--prefix` | String | Add label prefix |
 | `--rules` | Path | De-dupe against existing rules |
 | `--append` / `--overwrite` | switches | File write mode |
+| `--no-input-safe-text` | boolean | Suggest reads literal names from an unprotected candidate file. Its default accepts the protected output of Discover. |
 | `--quote-style` | `"` \| `'` | Quote character used in suggested rules output. |
 
 ---

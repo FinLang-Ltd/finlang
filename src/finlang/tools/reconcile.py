@@ -31,14 +31,25 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
+from collections import Counter
+from finlang.utils.dates import COMPACT_LOCAL_PREFIX, LOCAL_DATE_PREFIX as _AMBIGUOUS_DATE_RE, strip_date_weekday
+from finlang.utils.report_artifacts import managed_reports
+from finlang.utils.safe_text import encode_safe_value, decode_safe_value
 from typing import NamedTuple, List, Optional, Dict, Any, Tuple, Sequence
 
 
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
+
+RECONCILE_ARTIFACTS = (
+    "reconcile_report.json", "reconcile_report.html", "reconcile_mismatches.csv",
+    "reconcile_identity_failures.json", "reconcile_identity_failures.csv",
+    "reconcile_orphans_finlang.csv", "reconcile_orphans_ml.csv",
+)
+
 
 class IdentityMismatchError(ValueError):
     """Raised when --reconcile-identity-fields detects positional misalignment.
@@ -91,7 +102,7 @@ class ReconcileResult(NamedTuple):
 # CSV reading helpers
 # ---------------------------------------------------------------------------
 
-def _read_csv_rows(path: str) -> List[Dict[str, str]]:
+def _read_csv_rows(path: str, encoding: str = "utf-8-sig") -> List[Dict[str, str]]:
     """Read all rows of a CSV as a list of dicts.
 
     Auto-detects delimiter via csv.Sniffer (handles comma, semicolon, tab,
@@ -112,7 +123,7 @@ def _read_csv_rows(path: str) -> List[Dict[str, str]]:
         raise FileNotFoundError(f"CSV not found: {path}")
 
     rows: List[Dict[str, str]] = []
-    with open(path, "r", newline="", encoding="utf-8-sig") as f:
+    with open(path, "r", newline="", encoding=encoding) as f:
         sample = f.read(8192)
         f.seek(0)
         try:
@@ -122,6 +133,10 @@ def _read_csv_rows(path: str) -> List[Dict[str, str]]:
         reader = csv.DictReader(f, dialect=dialect)
         if not reader.fieldnames:
             raise ValueError(f"CSV has no header row: {path}")
+        headers = [h.strip().lower() for h in reader.fieldnames]
+        duplicates = [h for h, count in Counter(headers).items() if count > 1]
+        if duplicates:
+            raise ValueError(f"Duplicate CSV header(s) in {path}: {duplicates}")
         for i, row in enumerate(reader):
             # Ragged rows: DictReader puts surplus fields in a list under the
             # None restkey and fills missing fields with None. Either way the
@@ -206,9 +221,6 @@ def _validate_field_presence(
 # Identity guard (SOL-103) — positional alignment verification
 # ---------------------------------------------------------------------------
 
-_AMBIGUOUS_DATE_RE = re.compile(r"^\s*(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})\s*$")
-
-
 def is_ambiguous_date(value: Optional[str]) -> bool:
     """True if a date string could be read as either DD/MM or MM/DD.
 
@@ -217,7 +229,8 @@ def is_ambiguous_date(value: Optional[str]) -> bool:
     locale, and nothing in the string says which. ISO (YYYY-MM-DD) and any
     value with a component > 12 are unambiguous and return False.
     """
-    m = _AMBIGUOUS_DATE_RE.match(value or "")
+    text = strip_date_weekday((value or "").strip())
+    m = _AMBIGUOUS_DATE_RE.match(text) or COMPACT_LOCAL_PREFIX.match(text)
     if not m:
         return False
     first, second = int(m.group(1)), int(m.group(2))
@@ -249,29 +262,26 @@ def _identity_normalise(
     Reuses verify.py's normalisers rather than forking new copies — one
     source of truth per DOCUMENT_MAP's amount-parsing sync rule.
     """
-    from finlang.tools.verify import (
-        _normalize_amount_string,
-        _normalize_date_string,
-        _strip_injection_quote,
-    )
+    from finlang.tools.verify import _parse_bank_number, _amount_2dp
+    from finlang.utils.dates import parse_input_date
+    import pandas as pd
     v = (value or "").strip()
     field_lower = field.lower()
     if field_lower == "amount":
-        return _normalize_amount_string(v)
+        value = _parse_bank_number(v, ".", None)
+        return _amount_2dp(str(value)) if value is not None else ""
     if field_lower == "date":
-        return _normalize_date_string(v, dayfirst=dayfirst, date_format=date_format)
-    # Unquote the engine's formula-injection prefix before comparing: the
-    # FinLang side is engine-written ('+44 TAXI...) while an ML pipeline
-    # reads the raw source (+44 TAXI...). Same transaction, must compare
-    # equal — applies to both identity-guard and key construction (this
-    # function is the shared canonicalisation contract for both).
-    return _strip_injection_quote(v).strip().lower()
+        date = parse_input_date(v, dayfirst=dayfirst, date_format=date_format)
+        return date.strftime("%Y-%m-%d") if pd.notna(date) else ""
+    # Local export quoting was resolved against its original text before alignment.
+    return v.strip().lower()
 
 
 def _check_identity(
     finlang_rows: List[Dict[str, str]],
     ml_rows: List[Dict[str, str]],
     identity_fields: List[str],
+    identity_rows: List[Dict[str, str]],
     ml_dayfirst: bool = False,
     ml_date_format: Optional[str] = None,
 ) -> List[dict]:
@@ -286,11 +296,11 @@ def _check_identity(
     for i, (fl_row, ml_row) in enumerate(zip(finlang_rows, ml_rows)):
         differing: List[str] = []
         for field in identity_fields:
-            fl_val = _identity_normalise(field, _resolve_field(fl_row, field))
+            fl_val = _identity_normalise(field, _resolve_field(identity_rows[i], field))
             ml_val = _identity_normalise(field, _resolve_field(ml_row, field),
                                          dayfirst=ml_dayfirst,
                                          date_format=ml_date_format)
-            if fl_val != ml_val:
+            if not fl_val or not ml_val or fl_val != ml_val:
                 differing.append(field)
         if not differing:
             continue
@@ -378,6 +388,8 @@ def _build_key_index(
                                 dayfirst=dayfirst, date_format=date_format)
             for f in key_fields
         )
+        if not all(key):
+            raise ValueError(f"Blank or invalid transaction key in {source_label}, row {i + 1}, fields {key_fields}")
         if key in index or key in duplicates:
             duplicates.setdefault(key, [index[key]] if key in index else [])
             duplicates[key].append(i)
@@ -511,7 +523,8 @@ def _infer_ml_date_convention(
     for row in ml_rows:
         for f in date_fields:
             raw = (_resolve_field(row, f) or "").strip()
-            m = _AMBIGUOUS_DATE_RE.match(raw)
+            raw = strip_date_weekday(raw)
+            m = _AMBIGUOUS_DATE_RE.match(raw) or COMPACT_LOCAL_PREFIX.match(raw)
             if not m:
                 continue  # ISO or unparseable — nothing to infer from
             first, second = int(m.group(1)), int(m.group(2))
@@ -573,6 +586,7 @@ def _align_by_key(
     finlang_rows: List[Dict[str, str]],
     ml_rows: List[Dict[str, str]],
     key_fields: List[str],
+    identity_rows: List[Dict[str, str]],
     ml_dayfirst: bool = False,
     ml_date_format: Optional[str] = None,
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[int], List[dict], List[dict]]:
@@ -590,7 +604,7 @@ def _align_by_key(
     """
     # FinLang's side is engine-written ISO by construction — never reinterpret
     # it. Only the ML side carries an external system's local convention.
-    fl_index = _build_key_index(finlang_rows, key_fields, "FinLang output")
+    fl_index = _build_key_index(identity_rows, key_fields, "FinLang output")
     ml_index = _build_key_index(ml_rows, key_fields, "ML output",
                                 dayfirst=ml_dayfirst, date_format=ml_date_format)
 
@@ -600,11 +614,8 @@ def _align_by_key(
     orphans_finlang: List[dict] = []
     matched_ml_indices: set = set()
 
-    for i, row in enumerate(finlang_rows):
-        key = tuple(
-            _identity_normalise(f, _resolve_field(row, f))
-            for f in key_fields
-        )
+    for key, i in fl_index.items():
+        row = finlang_rows[i]
         ml_i = ml_index.get(key)
         if ml_i is None:
             orphans_finlang.append(_orphan_context(row, i + 1))
@@ -698,6 +709,7 @@ class _RowWriters:
     fields: Dict[str, _Rule]
     flags: Dict[str, _Rule]
     flag_value: Optional[str] = None
+    values: Dict[str, str] = dataclass_field(default_factory=dict)
 
 
 AuditIndex = Dict[int, _RowWriters]
@@ -706,6 +718,10 @@ AuditIndex = Dict[int, _RowWriters]
 def _record_added_flags(entry: Dict[str, Any], writers: _RowWriters, rule: _Rule) -> None:
     """Both audit modes record actual changes. Repeated flag additions are no-ops."""
     changes = entry.get("changes")
+    if isinstance(changes, dict):
+        for name, change in changes.items():
+            if isinstance(change, dict) and isinstance(change.get("new"), str):
+                writers.values[name.lower()] = change["new"]
     change = changes.get("flags") if isinstance(changes, dict) else None
     if not isinstance(change, dict):
         return
@@ -796,6 +812,8 @@ def _unescape_flags(value: str, original: Optional[str]) -> str:
     """Reverse a spreadsheet quote only when the original flag text confirms it."""
     from finlang.tools.verify import _strip_injection_quote
 
+    if isinstance(original, str) and value == encode_safe_value(original).strip():
+        return original.strip()
     if isinstance(original, str) and _strip_injection_quote(value).strip() == original.strip():
         return original.strip()
     return value
@@ -865,6 +883,7 @@ def _compare_rows(
     row_indices: Optional[List[int]] = None,
     audit_capped: bool = False,
     original_flags: Optional[Sequence[str]] = None,
+    original_text=None,
 ) -> List[dict]:
     """Compare aligned rows field-by-field on the reconcile fields.
 
@@ -891,14 +910,17 @@ def _compare_rows(
         for field in reconcile_fields:
             fl_val = _resolve_field(fl_row, field) or ""
             ml_val = _resolve_field(ml_row, field) or ""
+            if fl_val.startswith("'"):
+                writer = audit_index.get(i)
+                name = field.lower()
+                original = writer.values.get(name) if writer else None
+                if original_text is not None and name in original_text:
+                    original = original_text[name].iloc[i]
+                elif name == "flags" and original_flags is not None:
+                    original = original_flags[i]
+                fl_val = _unescape_flags(fl_val, original)
             if fl_val == ml_val:
                 continue
-            if field.lower() == "flags" and fl_val.startswith("'"):
-                writer = audit_index.get(i)
-                original = original_flags[i] if original_flags is not None else (
-                    writer.flag_value if writer else None)
-                if _unescape_flags(fl_val, original) == ml_val:
-                    continue
             differing_fields.append(field)
 
         if not differing_fields:
@@ -930,6 +952,7 @@ def _compare_rows(
 # Orchestrator
 # ---------------------------------------------------------------------------
 
+@managed_reports(RECONCILE_ARTIFACTS, ("finlang_output", "ml_output", "audit_path"), independent_pair=True)
 def run_reconciliation(
     finlang_output: str,
     ml_output: str,
@@ -943,6 +966,8 @@ def run_reconciliation(
     ml_date_format: Optional[str] = None,
     *,
     original_flags: Optional[Sequence[str]] = None,
+    original_text=None,
+    finlang_encoding: str = "utf-8-sig",
 ) -> ReconcileResult:
     """Run reconciliation: compare FinLang output against ML output.
 
@@ -952,6 +977,8 @@ def run_reconciliation(
         reconcile_fields: Field names to compare. Defaults to ["category"].
         output_dir: If set, write reconcile_report.json and (if any
             mismatches) reconcile_mismatches.csv into this directory.
+        finlang_encoding: Encoding of FinLang's exported CSV; the external reference is UTF-8.
+        original_text: Optional canonical DataFrame in output row order before CSV escaping.
         original_flags: FinLang flag values in output row order before CSV escaping.
             The CLI supplies these to distinguish inserted and literal apostrophes.
         audit_path: Path to FinLang's audit.json. Used to populate rule
@@ -1000,8 +1027,13 @@ def run_reconciliation(
             "a positional guard, the other replaces positional alignment."
         )
 
-    finlang_rows = _read_csv_rows(finlang_output)
+    import codecs
+    if codecs.lookup(finlang_encoding).name == "utf-8":
+        finlang_encoding = "utf-8-sig"
+    finlang_rows = _read_csv_rows(finlang_output, finlang_encoding)
     ml_rows = _read_csv_rows(ml_output)
+    if original_text is not None and len(original_text) != len(finlang_rows):
+        raise ValueError("Original text must correspond to each FinLang output row.")
     if original_flags is not None and len(original_flags) != len(finlang_rows):
         raise ValueError("Original flags must correspond to each FinLang output row.")
 
@@ -1012,6 +1044,29 @@ def run_reconciliation(
     # Missing on either side = exit 1 (structural error), not exit 3.
     _validate_field_presence(finlang_rows, fields, "FinLang output")
     _validate_field_presence(ml_rows, fields, "ML output")
+
+    # A local export may quote text. Retain the exact raw values for mismatch
+    # evidence and resolve identity against an unescaped copy of those fields.
+    identity_rows = finlang_rows
+    pairing = identity_fields or key_fields or ()
+    if pairing:
+        identity_rows = []
+        for i, row in enumerate(finlang_rows):
+            key_row = row
+            for field in pairing:
+                name = field.lower()
+                if name in ("date", "amount"):
+                    continue
+                column = next((col for col in row if col.lower() == name), None)
+                if column is None or not row[column].startswith("'"):
+                    continue
+                if key_row is row:
+                    key_row = row.copy()
+                if original_text is not None and name in original_text:
+                    key_row[column] = _unescape_flags(row[column], original_text[name].iloc[i])
+                else:
+                    key_row[column] = decode_safe_value(row[column])
+            identity_rows.append(key_row)
 
     # Identity guard (SOL-103): verify positional alignment of identity
     # fields BEFORE trusting any field-level comparison. Refuses to
@@ -1028,7 +1083,7 @@ def run_reconciliation(
                 ml_rows, identity_fields, headless)
         id_dayfirst = date_decision["dayfirst"]
         identity_failures = _check_identity(
-            finlang_rows, ml_rows, identity_fields,
+            finlang_rows, ml_rows, identity_fields, identity_rows,
             ml_dayfirst=id_dayfirst, ml_date_format=ml_date_format,
         )
         if identity_failures:
@@ -1096,16 +1151,16 @@ def run_reconciliation(
         ml_dayfirst = date_decision["dayfirst"]
         (fl_matched, ml_matched, fl_indices,
          orphans_finlang, orphans_ml) = _align_by_key(
-            finlang_rows, ml_rows, key_fields,
+            finlang_rows, ml_rows, key_fields, identity_rows,
             ml_dayfirst=ml_dayfirst, ml_date_format=ml_date_format)
         mismatches = _compare_rows(
             fl_matched, ml_matched, fields, audit_index, row_indices=fl_indices,
-            audit_capped=audit_capped, original_flags=original_flags)
+            audit_capped=audit_capped, original_flags=original_flags, original_text=original_text)
         rows_compared = len(fl_matched)
         alignment_mode = "key:" + ",".join(key_fields)
     else:
         mismatches = _compare_rows(finlang_rows, ml_rows, fields, audit_index,
-                                   audit_capped=audit_capped, original_flags=original_flags)
+                                   audit_capped=audit_capped, original_flags=original_flags, original_text=original_text)
         rows_compared = len(finlang_rows)
         alignment_mode = "positional"
 
@@ -1140,7 +1195,6 @@ def run_reconciliation(
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-        _write_report_json(result, output_dir)
         if mismatches:
             _write_mismatches_csv(mismatches, fields, output_dir)
         if result.orphans_finlang:
@@ -1159,6 +1213,7 @@ def run_reconciliation(
             generate_html_report(
                 result, os.path.join(output_dir, "reconcile_report.html")
             )
+        _write_report_json(result, output_dir)
 
     return result
 
@@ -1174,7 +1229,7 @@ def _print_result(result: ReconcileResult) -> None:
     if result.rows_compared > 0:
         match_rate = 100.0 * result.matches / result.rows_compared
     else:
-        match_rate = 100.0
+        match_rate = None
 
     if result.success:
         print(
@@ -1184,7 +1239,7 @@ def _print_result(result: ReconcileResult) -> None:
     else:
         print(
             f"Reconciliation: {result.mismatches} mismatches in {rows_fmt} rows "
-            f"(match rate {match_rate:.2f}%)"
+            + (f"(match rate {match_rate:.2f}%)" if match_rate is not None else "(no paired rows)")
         )
         for m in result.mismatch_rows[:10]:
             row = m.get("row_number", "?")
@@ -1221,7 +1276,7 @@ def _write_report_json(result: ReconcileResult, output_dir: str) -> None:
     if result.rows_compared > 0:
         match_rate = round(100.0 * result.matches / result.rows_compared, 2)
     else:
-        match_rate = 100.0
+        match_rate = None
 
     report: Dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

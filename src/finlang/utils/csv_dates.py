@@ -20,8 +20,7 @@
 # FinLang™ is a trademark of FinLang Ltd.
 
 
-"""Keep the bank's date text intact until FinLang applies its date format."""
-import os
+"""Preserve bank CSV text until explicit field normalization."""
 
 import pandas as pd
 
@@ -29,75 +28,49 @@ from finlang.mapping.bank import amount_from_legs
 
 
 class RetryDateReadWithC(ValueError):
-    """The Arrow date projection could not be paired with the original rows."""
+    """Read these irregular records with the standard CSV reader."""
 
 
 def canonical_date_header(columns):
     return next((name for name in columns if str(name).strip().lower() == "date"), None)
 
 
-def _source_revision(path):
-    stat = os.stat(path)
-    return stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-
 def read_bank_csv(path, *, engine, bank_columns=None, number_format=(".", None), **options):
-    """Keep source dates and debit/credit text available before CSV type inference."""
-    def selected(headers):
-        if bank_columns is None:
-            return canonical_date_header(headers), {}
-        return bank_columns(headers)
-
-    revision = _source_revision(path)
-    if engine != "pyarrow":
-        probe = pd.read_csv(path, engine=engine, nrows=1, **{**options, "dtype": str})
-        if not isinstance(probe.index, pd.RangeIndex):
-            raise pd.errors.ParserError("The first bank record exceeds the header width.")
-        date, legs = selected(probe.columns)
-        if options.get("dtype") is None and date is not None:
-            options["dtype"] = {date: str}
-        frame = pd.read_csv(path, engine=engine, **options)
-        if not legs:
-            return frame
-        # Never let native NA inference turn a bank's "N/A" into a blank leg.
-        # The full read above has already validated record widths. Retain only
-        # the source legs in this pass, even on a wide bank export.
-        raw = pd.read_csv(path, engine=engine, usecols=list(legs.values()),
-                          **{**options, "dtype": str, "keep_default_na": False})
-    else:
+    """Read bank cells as written. Only mapped amounts and dates get typed later."""
+    encoding = options.get("encoding", "utf-8-sig")
+    delimiter = options.get("sep", ",")
+    if engine == "pyarrow":
         import pyarrow as pa
         import pyarrow.csv as arrow_csv
 
-        frame = pd.read_csv(path, engine=engine, **options)
-        if not frame.columns.is_unique:
-            raise RetryDateReadWithC("Duplicate bank headers require the standard column names.")
-        date, legs = selected(frame.columns)
-        columns = list(legs.values())
-        if date is not None and (options.get("dtype") is not None or not pd.api.types.is_string_dtype(frame[date])):
-            columns.append(date)
-        if not columns:
-            return frame
-        # pandas applies dtype=str after Arrow inference. Project the original
-        # fields with the same record boundaries and source encoding.
+        # pandas applies dtype=str after Arrow's inference, which loses leading
+        # zeroes. Give the Arrow reader the source schema before reading the data.
+        headers = pd.read_csv(path, encoding=encoding, sep=delimiter, nrows=0).columns
         try:
-            raw = arrow_csv.read_csv(
-                path, read_options=arrow_csv.ReadOptions(encoding=options["encoding"]),
-                parse_options=arrow_csv.ParseOptions(delimiter=options.get("sep", ","),
-                                                     invalid_row_handler=lambda row: "skip"),
-                convert_options=arrow_csv.ConvertOptions(include_columns=columns,
-                                                         column_types={c: pa.string() for c in columns},
+            table = arrow_csv.read_csv(
+                path, read_options=arrow_csv.ReadOptions(encoding=encoding),
+                parse_options=arrow_csv.ParseOptions(delimiter=delimiter, newlines_in_values=True),
+                convert_options=arrow_csv.ConvertOptions(column_types={key: pa.string() for key in headers},
                                                          strings_can_be_null=False),
-            ).to_pandas()
+            )
         except (pa.ArrowInvalid, pa.ArrowKeyError, UnicodeError) as exc:
-            raise RetryDateReadWithC("Could not read original bank fields.") from exc
+            raise RetryDateReadWithC("Read irregular bank records with the standard reader.") from exc
+        if list(headers) != table.column_names:
+            raise RetryDateReadWithC("Use the standard reader for repeated or unnamed bank headers.")
+        frame = table.to_pandas()
+    else:
+        # The pandas C tokenizer discards everything after an embedded NUL.
+        # The Python CSV reader preserves it for the canonical text sanitizer.
+        if engine == "c":
+            with open(path, "rb") as source:
+                if any(b"\0" in chunk for chunk in iter(lambda: source.read(1024 * 1024), b"")):
+                    engine = "python"
+        options.update(dtype=str, keep_default_na=False)
+        frame = pd.read_csv(path, engine=engine, **options)
 
-    if len(raw) != len(frame) or _source_revision(path) != revision:
-        raise RetryDateReadWithC("Original bank fields and parsed rows do not match.")
-    if engine == "pyarrow" and date in raw:
-        frame[date] = raw[date].array
-    if legs:
-        source = raw[list(legs.values())].rename(columns={name: leg for leg, name in legs.items()})
-        # Preserve native formatting of pass-through columns. The importer
-        # consumes this amount before header mapping or any DataFrame copies.
-        frame.attrs["bank_leg_amount"] = amount_from_legs(source, *number_format).array
+    if bank_columns:
+        _, legs = bank_columns(frame.columns)
+        if legs:
+            source = frame[list(legs.values())].rename(columns={name: leg for leg, name in legs.items()})
+            frame.attrs["bank_leg_amount"] = amount_from_legs(source, *number_format).array
     return frame

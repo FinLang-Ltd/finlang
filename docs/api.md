@@ -127,6 +127,7 @@ Response:
 
 ```json
 {
+  "output_safe_text": true,
   "output_csv": "date,counterparty,amount,memo,category,...\n2024-01-15,TESCO STORES 1234,-45.20,GROCERIES,Groceries,...\n2024-01-16,SHELL FUEL,-65.00,FORECOURT,Fuel,...\n...",
   "audit": [
     {"row": 0, "rule": "GROCERIES: Tesco", "changes": {"category": "Groceries"}},
@@ -258,6 +259,12 @@ Candidates being evaluated when buyer or customer demand surfaces:
 Async job queues, persistent storage, multi-tenancy, OAuth/JWT, and rate metering remain explicitly **out of scope**. Those are hosted-SaaS concerns.
 
 ---
+
+## Reading results
+
+The response to a successful discovery request includes the number of source rows read, accepted and dropped. A successful process request returns the generated CSV decoded with the requested output codec. To re-import a spreadsheet-safe FinLang export, set the form field `input_safe_text=true`. Raw bank uploads use the default `false`.
+
+When a requested audit or report is missing or unreadable, the API returns HTTP 500 and names the artifact. When checks are disabled, the corresponding report fields can be null.
 
 ## 📚 Related Documentation
 

@@ -70,6 +70,8 @@ An English weekday can precede a date, as in `Monday, 2026-01-05` or `Mon 05/01/
 | `--dayfirst`             | Use day-first input dates. `05/01/2026` means 1 May by default or 5 January with this switch. ISO dates keep their calendar date in either mode. |
 | `--encoding NAME`        | Input file encoding (e.g., `utf-8`, `latin-1`, or `auto`).   |
 | `--date-format STR`      | Explicit strptime format for the input (e.g., `%d%m%y`). Takes precedence over `--dayfirst`.       |
+| `--input-safe-text` | Decode spreadsheet protection on a FinLang export before applying rules. Leave off for an original bank file. |
+| `--output-text-format legacy\|reversible` | The default `legacy` keeps historical CSV bytes. Choose `reversible` for files that FinLang can read back with `--input-safe-text`, including literal apostrophes before formula prefixes. |
 | `--output-encoding NAME` | Output encoding (default UTF-8).                             |
 | `--timings`              | Print basic step timings to STDERR.                          |
 | `--fail-threshold F`     | Abort if drop-rate > `F` (fraction `0.0–1.0`).               |
@@ -102,6 +104,7 @@ Scan a processed CSV to find frequently-occurring, **uncategorized** counterpart
 | `--min-count N`                          | Minimum occurrences to include (default sensible). |
 | `--min-amount A`                         | Minimum absolute amount filter (optional).         |
 | `--top-k N`                              | Limit to top-N by frequency/weight (optional).     |
+| `--input-safe-text` / `--no-input-safe-text` | Discover normally reads a protected FinLang export. Select `--no-input-safe-text` for raw or unprotected CSV text. |
 | `--since-date YYYY-MM-DD`                | Only consider rows on/after this date.             |
 | `--include-excluded`                     | Include `exclude=True` rows in discovery (default: skip them). |
 | `--encoding NAME`                        | Input encoding or `auto`.                          |
@@ -305,3 +308,7 @@ A: Usually no. The bundled map covers most UK/EU banks. See `docs/mapping_guide.
 * `docs/api.md` — HTTP API wrapper over these CLI entry points (base install since v0.9.0)
 * `docs/workbench.md` — the Workbench local browser UI (`finlang-ui`) over the same entry points
 * `docs/api_reference.md` — full API endpoint reference
+
+### Output and evidence files
+
+Use different paths for the bank file, rules, external comparison, categorised CSV and audit. FinLang checks for overlapping files before writing, including hard links and names reserved for reports. The active default bank map and selected bundled rule packs are inputs too. When loaded from a ZIP, the backing archive is protected. A rerun replaces its own report files in the selected directory. On Windows, a locked CSV or audit can be saved under an alternate name. FinLang prints that name to stderr and uses it for the current comparison.

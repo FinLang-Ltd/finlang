@@ -28,11 +28,16 @@ import pandas as pd
 import re
 import unicodedata
 import argparse
+import json
+from datetime import date
+from pathlib import Path
 import sys
 import os
 from typing import Tuple, Optional, Any, List
 
-from finlang.mapping.bank import normalized_headers
+from finlang.mapping.bank import _to_number, normalized_headers
+from finlang.utils.output_paths import require_distinct_outputs
+from finlang.utils.safe_text import decode_safe_frame, encode_safe_text, safe_text_enabled
 from finlang.utils.csv_dates import RetryDateReadWithC
 from finlang.utils.csv_records import check_dropped_rows, read_bank_records
 from finlang.utils.dates import parse_input_dates
@@ -177,42 +182,11 @@ def _clean_counterparty(s: pd.Series) -> pd.Series:
     return s
 
 def _csv_safe_text(df: pd.DataFrame) -> pd.DataFrame:
-    """Optimized and NA-Safe: Escapes cells that could be interpreted as formulas."""
-    DANGER = ("=", "+", "-", "@", "\t")
-    # v0.9.1: "object" alone warns on pandas 3 (its default text dtype is 'str')
-    # and misses nullable "string" columns on pandas 2 -- pandas' documented
-    # cross-version form selects every text column on both majors.
-    obj = df.select_dtypes(include=["object", "string"])
-    if obj.empty:
-        return df
+    protected = df.copy()
+    for column in df.select_dtypes(include=["object", "string"]):
+        protected[column] = encode_safe_text(df[column])
+    return protected
 
-    # Column-level pre-checks (Guarded Apply) to avoid scanning everything
-    cols_to_fix: List[str] = []
-    for c in obj.columns:
-        # Ensure NA safety during string operations
-        s = obj[c].astype(str).fillna("")
-        lead = s.str.lstrip(" ")
-        
-        # Identify rows that are dangerous (using na=False for safety)
-        is_dangerous = lead.str.startswith(DANGER, na=False)
-        
-        # Identify rows that are already safe (quoted)
-        is_safe = s.str.startswith("'", na=False)
-
-        # Needs fix if any row is dangerous AND not safe
-        if (is_dangerous & ~is_safe).any():
-            cols_to_fix.append(c)
-
-    # Modifying a copy of the DF to avoid side effects, as this function might be reused.
-    df_out = df.copy()
-    for c in cols_to_fix:
-        s = df_out[c].astype(str).fillna("")
-        lead = s.str.lstrip(" ")
-        # CRITICAL FIX: NA-safe mask to avoid propagating NaNs through bitwise ops
-        mask = lead.str.startswith(DANGER, na=False) & ~s.str.startswith("'", na=False)
-        if mask.any():
-            df_out.loc[mask, c] = "'" + s[mask]
-    return df_out
 
 def _read_csv_hardened(
     path: str,
@@ -314,9 +288,8 @@ def discover_candidates(
         work_df[date_col] = parse_input_dates(work_df[date_col])
 
     if since_date:
-        since_dt = pd.to_datetime(since_date, errors='coerce')
-        if pd.notna(since_dt):
-            work_df = work_df[work_df[date_col] >= since_dt].copy()
+        since_dt = pd.Timestamp(date.fromisoformat(since_date))
+        work_df = work_df[work_df[date_col] >= since_dt].copy()
 
     # Define empty DF structures for early exit
     cols_all = ['counterparty_fingerprint', 'example_counterparty_name', 'count', 'last_seen_date', 'max_abs_amount', 'total_value']
@@ -401,86 +374,6 @@ def discover_candidates(
     
     return candidates_df, all_candidates_df
 
-def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.Series:
-    """Optimized number conversion with locale hardening (Synchronized with run_finlang)."""
-    # Already numeric -> done
-    if pd.api.types.is_numeric_dtype(series.dtype):
-        return pd.to_numeric(series, errors="coerce")
-
-    s = series.astype(str).str.strip()
-
-    # --- Sign normalization (always) ---
-    # Unicode minus (U+2212) -> '-'
-    s = s.str.replace('\u2212', '-', regex=False)
-
-    # Trailing minus: '123,45-' -> '-123,45'
-    trail_mask = s.str.endswith('-', na=False)
-    if trail_mask.any():
-        s = s.copy()
-        s.loc[trail_mask] = '-' + s.loc[trail_mask].str[:-1]
-
-    # Capture CR/DR indicators (case-insensitive) before stripping
-    # Ensure non-capturing groups (?:...) for compatibility/performance
-    s_upper = s.str.upper()
-    # No \b before token — handles no-space variants like 200DR (v0.7.6 fix)
-    cr_mask = s_upper.str.contains(r'(?:CR|CRED|CREDIT)\.?\s*$', regex=True, na=False)
-    dr_mask = s_upper.str.contains(r'(?:DR|DEB|DEBIT)\.?\s*$', regex=True, na=False)
-
-    # Strip CR/DR tokens (case-insensitive)
-    # Ensure non-capturing groups (?:...)
-    # Strip CR/DR tokens (true case-insensitive; non-capturing groups)
-    s = s.str.replace(r'(?i)\s*(?:CR|CRED|CREDIT)\.?\s*$', '', regex=True)
-    s = s.str.replace(r'(?i)\s*(?:DR|DEB|DEBIT)\.?\s*$', '', regex=True)
-
-    # --- Fast path: default locale and already clean numeric strings ---
-    if (decimal == "." or decimal is None) and not thousands:
-        # Updated regex to include optional scientific notation: ^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$
-        maybe_clean = s.str.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", na=False)
-        if maybe_clean.all():
-            vals = pd.to_numeric(s, errors="coerce")
-            # Apply CR/DR semantics: DR => negative, CR => positive
-            if dr_mask.any():
-                vals = vals.copy()  # defensive copy
-                vals.loc[dr_mask] = vals.loc[dr_mask].abs() * -1
-            if cr_mask.any():
-                vals = vals.copy()  # defensive copy
-                vals.loc[cr_mask] = vals.loc[cr_mask].abs()
-            return vals
-
-    # --- Full canonicalization tail (baseline parity) ---
-    # Accounting negatives: (123.45) -> -123.45
-    mask_accounting = s.str.startswith("(", na=False) & s.str.endswith(")", na=False)
-    if mask_accounting.any():
-        # Copy only if we didn't already copy for trailing minus
-        # Check if s is potentially a view of the original series
-        if not trail_mask.any(): # Simplified check based on previous operations
-             s = s.copy()
-        s.loc[mask_accounting] = "-" + s.loc[mask_accounting].str.slice(1, -1).str.strip()
-
-    # Thousands removal
-    if thousands:
-        s = s.str.replace(thousands, "", regex=False)
-
-    # Remove currency symbols and NBSPs (Optimized Regex)
-    s = s.str.replace(_CURRENCY_NBSP_RE, "", regex=True)
-
-    # Decimal swap (Handles localized scientific notation conversion)
-    if decimal and decimal != ".":
-        s = s.str.replace(decimal, ".", regex=False)
-
-    # pd.to_numeric handles standard scientific notation (e.g. 1.23E+5)
-    vals = pd.to_numeric(s, errors="coerce")
-    
-    # Apply CR/DR semantics: DR => negative, CR => positive
-    if dr_mask.any():
-        vals = vals.copy()  # Ensure copy before modification
-        vals.loc[dr_mask] = vals.loc[dr_mask].abs() * -1
-    if cr_mask.any():
-        vals = vals.copy()  # Ensure copy before modification
-        vals.loc[cr_mask] = vals.loc[cr_mask].abs()
-    return vals
-
-
 def main(args_list=None):
     """CLI wrapper for the discover_candidates function."""
     parser = argparse.ArgumentParser(
@@ -499,6 +392,9 @@ def main(args_list=None):
     parser.add_argument("--since-date", type=str, help="Only consider transactions since this date (YYYY-MM-DD).")
     parser.add_argument("--top-k", type=int, help="Limit output to the top K most frequent candidates.")
     parser.add_argument("--fastio", action="store_true", help="Use pyarrow engine for fast CSV IO (if installed).")
+    parser.add_argument("--input-safe-text", action=argparse.BooleanOptionalAction, default=None,
+                        help="Read a spreadsheet-protected FinLang export (default). Use --no-input-safe-text for raw text.")
+    parser.add_argument("--_input-stats", dest="input_stats", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--headless", action="store_true", help="Suppress console status messages.")
     parser.add_argument("--include-excluded", action="store_true",
                         help="Include exclude=True rows in discovery (default: skip them).")
@@ -515,17 +411,18 @@ def main(args_list=None):
     parser.add_argument("--dayfirst", action="store_true", help="Parse ambiguous dates as DD/MM/YYYY (UK/EU style).")
     parser.add_argument("--date-format", type=str, default=None, help="Explicit strftime format for date parsing.")
     
-    # Handle argument parsing flexibility
+    args = parser.parse_args(args_list)
+    if not 0 <= args.fail_threshold <= 1:
+        parser.error("--fail-threshold must be a finite fraction from 0 to 1")
+    if args.since_date is not None:
+        try:
+            date.fromisoformat(args.since_date)
+        except ValueError:
+            parser.error("--since-date must be a real date in YYYY-MM-DD format")
     try:
-        if args_list is not None:
-            args = parser.parse_args(args_list)
-        elif sys.argv[1:]:
-            args = parser.parse_args()
-        else:
-            parser.print_help()
-            return
-    except SystemExit:
-        return
+        require_distinct_outputs([args.input], [args.candidates, args.all_candidates, args.input_stats])
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
 
     def log(msg: str):
         if not args.headless:
@@ -566,6 +463,12 @@ def main(args_list=None):
 
         # Standardize column names (lowercase, strip whitespace).
         df.columns = normalized_headers(df.columns)
+        if args.input_safe_text is not False:
+            original = df
+            df = decode_safe_frame(original)
+            if args.input_safe_text is None and not df.equals(original):
+                print("Reading apostrophe-prefixed cells as a FinLang export. "
+                      "Use --no-input-safe-text for raw bank text.", file=sys.stderr)
 
         # 2. Ensure canonical columns exist.
         required_cols = ["counterparty", "category", "amount", "date"]
@@ -582,19 +485,18 @@ def main(args_list=None):
         df["date"] = parse_input_dates(df["date"], dayfirst=args.dayfirst, date_format=args.date_format)
 
         # Drop rows where normalization failed and apply drop-rate guard (RC1 Requirement)
-        valid_mask = df["amount"].notna() & df["date"].notna()
+        finite_amount = df["amount"].notna() & ~df["amount"].isin([float("inf"), float("-inf")])
+        valid_mask = finite_amount & df["date"].notna()
         check_dropped_rows(total=len(df) + structural_drops, invalid=int((~valid_mask).sum()),
                            malformed=structural_drops, strict=args.strict_parse,
                            threshold=args.fail_threshold, headless=args.headless)
 
+        rows_in = len(df) + structural_drops
         df = df[valid_mask].copy()
-
-        if df.empty:
-            log("No valid transactions found in the input file.")
-            # Write empty output files
-            pd.DataFrame().to_csv(args.candidates, index=False)
-            pd.DataFrame().to_csv(args.all_candidates, index=False)
-            return
+        if args.input_stats:
+            with args.input_stats.open("x", encoding="utf-8") as f:
+                json.dump({"rows_in": rows_in, "rows_out": len(df), "rows_dropped": rows_in - len(df),
+                           "rows_malformed": structural_drops, "input_warnings": []}, f)
 
         # 4. Run the discovery algorithm.
         log("2. Discovering candidates...")
@@ -612,7 +514,7 @@ def main(args_list=None):
 
         # Apply CSV injection protection before writing (using optimized version)
         # Allow disabling via environment variable for consistency with main CLI
-        if str(os.getenv("FINLANG_SAFE_TEXT", "1")).lower() not in ("0", "false", "no"):
+        if safe_text_enabled():
             # _csv_safe_text returns a modified copy
             candidates_df = _csv_safe_text(candidates_df)
             all_candidates_df = _csv_safe_text(all_candidates_df)

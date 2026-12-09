@@ -132,12 +132,12 @@ Demonstrates FinLang operators and syntax. Not for production use.
 For complex use cases, FinLang Ltd offers commercial rule packs with deeper coverage.
 
 ### Banking Pack v1.0 (£499, one-time)
-**92 rules** for UK banking data normalization.
+**101 rules** for UK banking data normalization.
 
 | File | Rules | Purpose |
 |------|-------|---------|
-| `Banking.ReconcileHeuristics.fin` | 56 | Transaction type classification, UK payment rails (BACS, FPS, CHAPS) |
-| `Banking.BankFees.fin` | 26 | Fee separation, interest classification, RBS/NatWest codes |
+| `Banking.ReconcileHeuristics.fin` | 62 | Transaction type classification, UK payment rails (BACS, FPS, CHAPS) |
+| `Banking.BankFees.fin` | 29 | Fee separation, interest classification, RBS/NatWest codes |
 | `Banking.DuplicateHeuristics.fin` | 10 | Reversal, correction, and duplicate detection |
 
 **Key features:**

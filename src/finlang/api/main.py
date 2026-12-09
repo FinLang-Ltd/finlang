@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Lock
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -52,6 +53,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from finlang import __version__
+from finlang.utils.safe_text import safe_text_enabled
 
 # ----------------------------------------------------------------------
 # App
@@ -151,6 +153,7 @@ class ProcessStats(InputStats):
 
 
 class ProcessResponse(BaseModel):
+    output_safe_text: bool
     output_csv: str
     audit: Optional[list] = None
     verify_report: Optional[dict] = None
@@ -195,7 +198,13 @@ class ValidateRulesResponse(BaseModel):
     error: Optional[str] = None  # engine stderr, verbatim, when ok is False
 
 
+class DiscoverStats(InputStats):
+    rows_out: int
+
+
 class DiscoverResponse(BaseModel):
+    output_safe_text: bool
+    stats: DiscoverStats
     candidates_csv: str
     all_candidates_csv: Optional[str] = None
     stderr: str = ""
@@ -284,30 +293,49 @@ async def _save_upload(upload: UploadFile, dest: Path) -> int:
     return written
 
 
-def _row_count(path: Path, encoding: str = "utf-8-sig") -> int:
-    """Best-effort CSV *record* count minus header. Counts records via the csv
-    reader, not physical lines, so a quoted field carrying an embedded newline
-    stays one row — a naive line count overstated rows_in/rows_out (and the Run
-    banner) whenever a memo held a newline (SOL-112 review). Uses the engine's
-    own delimiter heuristic (comma/semicolon/tab/pipe) rather than assuming the
-    comma dialect (round 3), and reads with the caller's encoding rather than
-    assuming utf-8-sig — a UTF-16 upload the engine processed fine was counted
-    as garbage lines otherwise (round 4); "auto" resolves through the engine's
-    own detector, matched case-insensitively exactly as the CLI does at its
-    --encoding handling (round 5: "AUTO" fell through to a nonexistent codec
-    and returned -1 while the engine processed fine). The detector's limits are
-    the engine's limits by design — parity with what the engine read, not
-    independent detection. Reused, not copied: parallel heuristics would drift.
-    Returns -1 if unreadable."""
+def _read_artifact(path: Path, encoding: str = "utf-8", *, allow_empty: bool = False) -> str:
+    """Read one promised engine artifact without translating embedded newlines."""
     try:
-        from finlang.cli.run_finlang import _auto_pick_encoding, _detect_delimiter
+        with path.open(encoding=encoding, newline="") as stream:
+            text = stream.read()
+        if not text and not allow_empty:
+            raise ValueError("empty file")
+    except (OSError, UnicodeError, LookupError, ValueError) as exc:
+        raise HTTPException(500, f"Engine output {path.name} is missing or unreadable.") from exc
+    return text
 
-        enc = _auto_pick_encoding(str(path), headless=True) if encoding.lower() == "auto" else encoding
-        delim = _detect_delimiter(str(path), encoding=enc) or ","
-        with path.open("r", encoding=enc, errors="replace", newline="") as f:
-            return max(0, sum(1 for _ in csv.reader(f, delimiter=delim)) - 1)
-    except Exception:
-        return -1
+
+def _read_json_artifact(path: Path, expected: type):
+    try:
+        value = json.loads(_read_artifact(path))
+        if not isinstance(value, expected) or (expected is dict and not value):
+            raise ValueError("unexpected JSON structure")
+        if expected is list and any(not isinstance(entry, dict) for entry in value):
+            raise ValueError("invalid audit entry")
+    except ValueError as exc:
+        raise HTTPException(500, f"Engine output {path.name} contains invalid JSON data.") from exc
+    return value
+
+
+_csv_count_lock = Lock()
+
+
+def _row_count(path: Path, encoding: str) -> int:
+    """Count records in the engine’s comma-delimited output, including wide cells."""
+    # Python's CSV field limit is process-wide. Set it just for this read and
+    # restore it even when a file cannot be parsed.
+    with _csv_count_lock:
+        previous_limit = csv.field_size_limit()
+        try:
+            csv.field_size_limit(max(previous_limit, min(path.stat().st_size, 2**31 - 1)))
+            with path.open(encoding=encoding, newline="") as stream:
+                records = csv.reader(stream, strict=True)
+                next(records, None)  # header
+                return sum(1 for _ in records)
+        except (OSError, csv.Error, UnicodeError, LookupError) as exc:
+            raise HTTPException(500, f"Cannot count records in engine output {path.name}.") from exc
+        finally:
+            csv.field_size_limit(previous_limit)
 
 
 def _engine_http_error(returncode: int, stderr: str) -> HTTPException:
@@ -521,8 +549,10 @@ async def process_csv(
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
     dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
+    input_safe_text: bool = Form(False, description="Read an exported FinLang CSV with spreadsheet-safe text escaping."),
     encoding: str = Form("utf-8-sig"),
     output_encoding: str = Form("utf-8"),
+    output_text_format: Optional[str] = Form(None, description="legacy or reversible spreadsheet protection. Omit to use the CLI default."),
     strict_parse: bool = Form(False),
     fail_threshold: float = Form(0.01),
     return_audit: bool = Form(True),
@@ -582,6 +612,12 @@ async def process_csv(
             "--fail-threshold", str(fail_threshold),
             "--headless",
         ]
+        if output_text_format is not None:
+            if output_text_format not in ("legacy", "reversible"):
+                raise HTTPException(422, "output_text_format must be legacy or reversible.")
+            cmd += ["--output-text-format", output_text_format]
+        if input_safe_text:
+            cmd.append("--input-safe-text")
         if thousands:
             cmd += ["--thousands", thousands]
         if dayfirst:
@@ -628,35 +664,18 @@ async def process_csv(
         if not out_csv.exists():
             raise HTTPException(500, "Engine completed but produced no output file.")
 
-        audit_data: Optional[list] = None
-        if audit_json and audit_json.exists():
-            try:
-                loaded = json.loads(audit_json.read_text(encoding="utf-8"))
-                audit_data = loaded if isinstance(loaded, list) else None
-            except Exception:
-                audit_data = None
-
-        verify_report: Optional[dict] = None
-        verify_report_html: Optional[str] = None
-        if verify_dir:
-            report_path = verify_dir / "verify_report.json"
-            if report_path.exists():
-                try:
-                    verify_report = json.loads(report_path.read_text(encoding="utf-8"))
-                except Exception:
-                    verify_report = None
-            if verify_html:
-                html_path = verify_dir / "verify_report.html"
-                if html_path.exists():
-                    verify_report_html = html_path.read_text(encoding="utf-8")
+        audit_data = _read_json_artifact(audit_json, list) if audit_json else None
+        verify_report = _read_json_artifact(verify_dir / "verify_report.json", dict) if verify_dir else None
+        verify_report_html = _read_artifact(verify_dir / "verify_report.html") if verify_html else None
 
         return ProcessResponse(
-            output_csv=out_csv.read_text(encoding="utf-8"),
+            output_safe_text=safe_text_enabled(),
+            output_csv=_read_artifact(out_csv, output_encoding),
             audit=audit_data,
             verify_report=verify_report,
             verify_report_html=verify_report_html,
             stats=ProcessStats(
-                **json.loads((d / "input_stats.json").read_text(encoding="utf-8")),
+                **_read_json_artifact(d / "input_stats.json", dict),
                 rows_out=_row_count(out_csv, output_encoding),
                 audit_entries=len(audit_data) if isinstance(audit_data, list) else 0,
                 duration_seconds=round(elapsed, 4),
@@ -681,6 +700,7 @@ async def discover(
     since_date: Optional[str] = Form(None, description="YYYY-MM-DD"),
     include_excluded: bool = Form(False),
     return_all: bool = Form(False, description="Also return the all-candidates table"),
+    input_safe_text: bool = Form(False, description="Read an exported FinLang CSV with spreadsheet-safe text escaping."),
     encoding: str = Form("utf-8-sig"),
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
@@ -699,11 +719,14 @@ async def discover(
             *FINLANG_DISCOVER_CLI,
             "--input", str(in_csv),
             "--candidates", str(candidates_csv),
+            "--headless",
+            "--_input-stats", str(d / "input_stats.json"),
             "--all", str(all_csv),
             "--min-count", str(min_count),
             "--encoding", encoding,
             "--decimal", decimal,
         ]
+        cmd.append("--input-safe-text" if input_safe_text else "--no-input-safe-text")
         if thousands:
             cmd += ["--thousands", thousands]
         if dayfirst:
@@ -721,17 +744,12 @@ async def discover(
         if result.returncode != 0:
             raise _engine_http_error(result.returncode, result.stderr)
 
+        stats = _read_json_artifact(d / "input_stats.json", dict)
         return DiscoverResponse(
-            candidates_csv=(
-                candidates_csv.read_text(encoding="utf-8")
-                if candidates_csv.exists()
-                else ""
-            ),
-            all_candidates_csv=(
-                all_csv.read_text(encoding="utf-8")
-                if return_all and all_csv.exists()
-                else None
-            ),
+            output_safe_text=safe_text_enabled(),
+            stats=DiscoverStats(**stats),
+            candidates_csv=_read_artifact(candidates_csv),
+            all_candidates_csv=_read_artifact(all_csv) if return_all else None,
             stderr=result.stderr,
         )
 
@@ -746,6 +764,7 @@ async def suggest(
     existing_rules: Optional[UploadFile] = File(
         None, description="Existing .fin rules (used for dedup)"
     ),
+    input_safe_text: bool = Form(True, description="Read spreadsheet-protected candidate names from discovery."),
     emit_match: str = Form("fuzzy", description="exact | fuzzy"),
     category: str = Form("Review"),
     prefix: str = Form("SUGGEST"),
@@ -780,12 +799,19 @@ async def suggest(
         if rules_fin:
             cmd += ["--rules", str(rules_fin)]
 
+        if not input_safe_text:
+            cmd.append("--no-input-safe-text")
+
+        # The CLI leaves no new file when there is nothing to suggest. Give
+        # that successful outcome an empty file before running it, so a file
+        # that disappears after generation can be reported as an error.
+        out_fin.touch()
         result = _run(cmd)
         if result.returncode != 0:
             raise _engine_http_error(result.returncode, result.stderr)
 
         return SuggestResponse(
-            rules_fin=out_fin.read_text(encoding="utf-8") if out_fin.exists() else "",
+            rules_fin=_read_artifact(out_fin, allow_empty=True),
             stderr=result.stderr,
         )
 
@@ -813,6 +839,7 @@ async def reconcile(
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
     dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
+    input_safe_text: bool = Form(False, description="Read an exported FinLang CSV with spreadsheet-safe text escaping."),
     encoding: str = Form("utf-8-sig"),
     output_encoding: str = Form("utf-8"),
     strict_parse: bool = Form(False),
@@ -887,6 +914,8 @@ async def reconcile(
             "--reconcile-output-dir", str(recon_dir),
             "--headless",
         ]
+        if input_safe_text:
+            cmd.append("--input-safe-text")
         if thousands:
             cmd += ["--thousands", thousands]
         if dayfirst:
@@ -927,36 +956,14 @@ async def reconcile(
         mismatches_path = recon_dir / "reconcile_mismatches.csv"
         html_path = recon_dir / "reconcile_report.html"
 
-        summary: Optional[dict] = None
-        if report_path.exists():
-            try:
-                summary = json.loads(report_path.read_text(encoding="utf-8"))
-            except Exception:
-                summary = None
-
-        mismatches_csv = ""
-        if mismatches_path.exists():
-            mismatches_csv = mismatches_path.read_text(encoding="utf-8")
-
-        # Key-mode orphan artefacts (absent in positional mode)
-        orphans_fl_path = recon_dir / "reconcile_orphans_finlang.csv"
-        orphans_ml_path = recon_dir / "reconcile_orphans_ml.csv"
-        orphans_finlang_csv = (orphans_fl_path.read_text(encoding="utf-8")
-                               if orphans_fl_path.exists() else "")
-        orphans_ml_csv = (orphans_ml_path.read_text(encoding="utf-8")
-                          if orphans_ml_path.exists() else "")
-
-        report_html: Optional[str] = None
-        if reconcile_html and html_path.exists():
-            report_html = html_path.read_text(encoding="utf-8")
-
-        audit_data: Optional[list] = None
-        if audit_json.exists():
-            try:
-                loaded = json.loads(audit_json.read_text(encoding="utf-8"))
-                audit_data = loaded if isinstance(loaded, list) else None
-            except Exception:
-                audit_data = None
+        summary = _read_json_artifact(report_path, dict)
+        mismatches_csv = _read_artifact(mismatches_path) if summary["mismatches"] else ""
+        orphans_finlang_csv = (_read_artifact(recon_dir / "reconcile_orphans_finlang.csv")
+                               if summary["orphans_finlang_count"] else "")
+        orphans_ml_csv = (_read_artifact(recon_dir / "reconcile_orphans_ml.csv")
+                          if summary["orphans_ml_count"] else "")
+        report_html = _read_artifact(html_path) if reconcile_html else None
+        audit_data = _read_json_artifact(audit_json, list)
 
         # format=html: return the HTML report directly with text/html content-type.
         # Bypasses JSON wrapping so browsers / Swagger UI render cleanly without
@@ -964,12 +971,6 @@ async def reconcile(
         # FastAPI's response_model validation is bypassed automatically when a
         # Response subclass is returned.
         if format == "html":
-            if not report_html:
-                raise HTTPException(
-                    500,
-                    "Engine completed but produced no HTML report — reconcile_html "
-                    "was true but the report file was missing or unreadable.",
-                )
             return HTMLResponse(content=report_html, status_code=200)
 
         return ReconcileResponse(
@@ -980,7 +981,7 @@ async def reconcile(
             report_html=report_html,
             audit=audit_data,
             stats=ReconcileStats(
-                **json.loads((d / "input_stats.json").read_text(encoding="utf-8")),
+                **_read_json_artifact(d / "input_stats.json", dict),
                 duration_seconds=round(elapsed, 4),
                 exit_code=result.returncode,
                 mismatches_found=result.returncode == 3,
@@ -1007,6 +1008,7 @@ async def impact(
     decimal: str = Form("."),
     thousands: Optional[str] = Form(None),
     dayfirst: bool = Form(False, description="Day-first reads 05/01/2026 as 5 January. Month-first (1 May) is the default."),
+    input_safe_text: bool = Form(False, description="Read an exported FinLang CSV with spreadsheet-safe text escaping."),
     encoding: str = Form("utf-8-sig"),
     strict_parse: bool = Form(False),
     fail_threshold: float = Form(0.01),
@@ -1065,6 +1067,8 @@ async def impact(
             "--fail-threshold", str(fail_threshold),
             "--headless",
         ]
+        if input_safe_text:
+            cmd.append("--input-safe-text")
         if thousands:
             cmd += ["--thousands", thousands]
         if dayfirst:
@@ -1096,25 +1100,12 @@ async def impact(
         changes_path = impact_dir / "impact_changes.csv"
         html_path = impact_dir / "impact_report.html"
 
-        summary: Optional[dict] = None
-        if report_path.exists():
-            try:
-                summary = json.loads(report_path.read_text(encoding="utf-8"))
-            except Exception:
-                summary = None
-
-        changes_csv = changes_path.read_text(encoding="utf-8") if changes_path.exists() else ""
-        report_html: Optional[str] = None
-        if impact_html and html_path.exists():
-            report_html = html_path.read_text(encoding="utf-8")
+        summary = _read_json_artifact(report_path, dict)
+        changes_csv = (_read_artifact(changes_path)
+                       if summary["behavioural_changed"] or summary["attribution_changed"] else "")
+        report_html = _read_artifact(html_path) if impact_html else None
 
         if format == "html":
-            if not report_html:
-                raise HTTPException(
-                    500,
-                    "Engine completed but produced no HTML report — impact_html "
-                    "was true but the report file was missing or unreadable.",
-                )
             return HTMLResponse(content=report_html, status_code=200)
 
         return ImpactResponse(
@@ -1122,7 +1113,7 @@ async def impact(
             changes_csv=changes_csv,
             report_html=report_html,
             stats=ImpactStats(
-                **json.loads((d / "input_stats.json").read_text(encoding="utf-8")),
+                **_read_json_artifact(d / "input_stats.json", dict),
                 duration_seconds=round(elapsed, 4),
                 exit_code=result.returncode,
                 behavioural_changes_found=result.returncode == 3,

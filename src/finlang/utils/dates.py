@@ -36,10 +36,10 @@ _WEEKDAY_PREFIX = re.compile(
 )
 _SEPARATOR = r"(?:\s*[-/.,]\s*|\s+)"
 _DATE_END = r"(?=$|[Tt\s]|,\s*\d)"
-_LOCAL_DATE = re.compile(
+LOCAL_DATE_PREFIX = re.compile(
     rf"^(\d{{1,2}}){_SEPARATOR}(\d{{1,2}}){_SEPARATOR}(\d{{4}}|\d{{2}}){_DATE_END}"
 )
-_COMPACT_LOCAL = re.compile(rf"^(\d{{2}})(\d{{2}})(\d{{2}}){_DATE_END}")
+COMPACT_LOCAL_PREFIX = re.compile(rf"^(\d{{2}})(\d{{2}})(\d{{2}}){_DATE_END}")
 _YEAR_FIRST = re.compile(
     rf"^(?:\d{{4}}{_SEPARATOR}\d{{1,2}}{_SEPARATOR}\d{{1,2}}|\d{{8}}){_DATE_END}"
 )
@@ -50,14 +50,19 @@ _MONTH_NAME = re.compile(
 )
 
 
+def strip_date_weekday(text: str) -> str:
+    """Remove optional weekday metadata before interpreting a numeric date."""
+    return _WEEKDAY_PREFIX.sub("", text, count=1)
+
+
 def _input_text(value, dayfirst: bool, date_format: str | None) -> str | None:
     text = str(value).strip()
     if date_format and date_format != "mixed":
         return text
-    text = _WEEKDAY_PREFIX.sub("", text, count=1)
+    text = strip_date_weekday(text)
     if _YEAR_FIRST.match(text):
         return text
-    local = _LOCAL_DATE.match(text) or _COMPACT_LOCAL.match(text)
+    local = LOCAL_DATE_PREFIX.match(text) or COMPACT_LOCAL_PREFIX.match(text)
     if local:
         first, second, year = local.groups()
         month, day = (second, first) if dayfirst else (first, second)

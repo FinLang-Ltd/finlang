@@ -16,7 +16,7 @@ rule "Sanity: Zero Amount" {
     - flags += "ZeroAmount"
 }
 
-rule "Sanity: Memo Mentions REFUND but No Category" {
+rule "Sanity: Memo Mentions REFUND" {
   match:
     - memo ~ "*REFUND*"
   set:

@@ -255,6 +255,10 @@ finlang --input data.csv --output out.csv --rules rules.fin --fail-threshold 0.0
 
 ---
 
+## How do I apply rules to a previous FinLang export?
+
+For a new file intended for another FinLang run, write it with `--output-text-format reversible`. Use `--input-safe-text` when rereading that spreadsheet-protected CSV with `finlang`. This decodes the leading apostrophe added to a name such as `+44 Taxi`. Leave the option off for the original bank CSV, where a leading apostrophe can be part of the real payee name. If an older export used the same spelling for two different payees, rerun from the bank original to distinguish them.
+
 ## 📚 Related Documentation
 
 - [flags.md](flags.md) – All CLI flags and canonical formats  

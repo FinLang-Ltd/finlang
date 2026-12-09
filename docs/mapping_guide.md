@@ -77,7 +77,7 @@ rule "Flag pending items" {
 }
 ```
 
-📌 Extra columns not in the canonical list are **passed through unchanged** to the output.
+Extra columns keep their text, including leading zeros and literal values such as `NA`. Spreadsheet protection can prefix specially formatted text with an apostrophe on export. Use `--input-safe-text` to read a protected FinLang export again.
 
 ---
 

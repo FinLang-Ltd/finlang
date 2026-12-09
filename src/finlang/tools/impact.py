@@ -45,6 +45,7 @@ the CLI layer prints `format_summary`'s lines.
 import csv
 import hashlib
 import json
+import math
 import os
 import time
 from collections import Counter
@@ -56,8 +57,11 @@ import pandas as pd
 
 from finlang import __version__
 from finlang.engine.finlang_engine import parse_action, run_audit
+from finlang.utils.report_artifacts import managed_reports
 from finlang.tools.reconcile import index_audit_entries, _RowWriters
 
+
+IMPACT_ARTIFACTS = ("impact_report.json", "impact_report.html", "impact_changes.csv")
 
 _ENGINE_COLS = ["counterparty", "amount", "date", "memo",
                 "category", "flags", "status", "exclude"]
@@ -272,6 +276,42 @@ def _rule_names(rules: List[Dict[str, Any]]) -> List[str]:
 # Orchestrator
 # ---------------------------------------------------------------------------
 
+def _distinguish_rule_names(baseline, candidate):
+    """Assign occurrence numbers only to names repeated within either rulebook."""
+    counts = Counter(_rule_names(baseline)) | Counter(_rule_names(candidate))
+    reserved = set(counts)
+    labels = {}
+    for name, count in counts.items():
+        if count < 2:
+            continue
+        for ordinal in range(1, count + 1):
+            label = f"{name} [#{ordinal}]"
+            while label in reserved:
+                label += "#"
+            reserved.add(label)
+            labels[name, ordinal] = label
+    if not labels:
+        return baseline, candidate, {}
+    definitions = {}
+    for rules in (baseline, candidate):
+        for rule, name in zip(rules, _rule_names(rules)):
+            signature = (tuple(rule.get("match", ())), tuple(rule.get("set", ())))
+            definitions.setdefault(name, set()).add(signature)
+    # Exact copies have the same human explanation. Their match counts still
+    # retain distinct identities so a single report row cannot exceed its cohort.
+    display = {label: name for (name, _), label in labels.items() if len(definitions[name]) == 1}
+
+    def identify(rules):
+        seen = Counter()
+        result = []
+        for rule, name in zip(rules, _rule_names(rules)):
+            seen[name] += 1
+            result.append({**rule, "name": labels.get((name, seen[name]), name)})
+        return result
+
+    return identify(baseline), identify(candidate), display
+
+
 def _sha256_of_rules_text(path: Optional[str]) -> str:
     """SHA-256 of the rule TEXT in a (combined) rules file.
 
@@ -298,6 +338,8 @@ def _sha256_of_rules_text(path: Optional[str]) -> str:
     return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
 
 
+@managed_reports(IMPACT_ARTIFACTS, ("input_file", "baseline_rules_file", "candidate_rules_file",
+                                   "baseline_hash_source", "candidate_hash_source"))
 def run_impact(
     df: pd.DataFrame,
     baseline_rules: List[Dict[str, Any]],
@@ -333,6 +375,7 @@ def run_impact(
         when `behavioural_changed > 0`, else 0.
     """
     t0 = time.perf_counter()
+    baseline_rules, candidate_rules, display_names = _distinguish_rule_names(baseline_rules, candidate_rules)
     n = len(df)
     engine_cols = [c for c in _ENGINE_COLS if c in df.columns]
     base_frame = df[engine_cols].reset_index(drop=True)  # Audit indices refer to row positions.
@@ -368,11 +411,17 @@ def run_impact(
     if disputed_flags:
         behavioural.loc[list(disputed_flags)] = True
 
+    def explanations(audit):
+        if not display_names:
+            return audit
+        return [{**entry, "rule": display_names.get(entry["rule"], entry["rule"])}
+                if "rule" in entry else entry for entry in audit]
+
     rule_a, rule_b, attribution_only = _row_attribution(
-        audit_a, audit_b, field_changes, disputed_flags, behavioural, baseline_rules + candidate_rules)
+        explanations(audit_a), explanations(audit_b), field_changes, disputed_flags, behavioural, baseline_rules + candidate_rules)
 
     amounts = pd.to_numeric(
-        df["amount"], errors="coerce").fillna(0.0).abs().reset_index(drop=True) \
+        df["amount"], errors="coerce").astype("float64").fillna(0.0).abs().reset_index(drop=True) \
         if "amount" in df.columns else pd.Series([0.0] * n)
 
     # Transition matrix: category-changed rows, indicative absolute amounts.
@@ -392,6 +441,8 @@ def run_impact(
             ascending=[False, True, True])
         for rec in grouped.to_dict("records"):
             rec["rows"] = int(rec["rows"])
+            if not math.isfinite(rec["indicative_amount"]):
+                raise ValueError("Impact transition volume exceeds the supported numeric range")
             rec["indicative_amount"] = round(float(rec["indicative_amount"]), 2)
             transitions.append(rec)
 
@@ -467,7 +518,6 @@ def run_impact(
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-        _write_report_json(result, output_dir)
         if result.changed_rows:
             _write_changes_csv(result, output_dir)
         if emit_html:
@@ -477,6 +527,7 @@ def run_impact(
             generate_html_report(
                 result, os.path.join(output_dir, "impact_report.html")
             )
+        _write_report_json(result, output_dir)
 
     return result
 

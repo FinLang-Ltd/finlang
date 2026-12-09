@@ -96,6 +96,10 @@ finlang \
 
 ---
 
+When a rule name appears more than once within a rulebook, Impact marks its occurrences in file order, for example Fees [#1] and Fees [#2]. The same numbering applies to both passes so their counts and row explanations remain distinguishable. A rerun in an existing directory replaces the previous Impact reports.
+
+Only one job can write to a report directory at a time. Concurrent jobs can use separate directories. The operating system releases the lock when the writer exits. Leave the small `.finlang-reports.lock` file in place between runs.
+
 ## 📋 Output Anatomy
 
 ### stdout summary

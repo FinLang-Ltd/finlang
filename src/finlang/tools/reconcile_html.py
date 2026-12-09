@@ -207,7 +207,8 @@ def generate_html_report(result: ReconcileResult, output_path: str) -> None:
     if result.rows_compared > 0:
         match_rate = round(100.0 * result.matches / result.rows_compared, 2)
     else:
-        match_rate = 100.0
+        match_rate = None
+    rate_text = f"{match_rate}%" if match_rate is not None else "no paired rows"
 
     if result.mismatches > 0:
         mismatch_summary = (
@@ -259,7 +260,7 @@ def generate_html_report(result: ReconcileResult, output_path: str) -> None:
 <html lang="en"><head><meta charset="utf-8"><title>FinLang Reconciliation</title><style>{_CSS}</style></head><body>
 <h1>FinLang Reconciliation — <span class="meta">{finlang_file} ↔ {ml_file}</span></h1>
 <div class="meta">{timestamp} · {alignment} alignment · field: <code>{fields_str}</code> · finlang {__version__} · audit_entries_loaded={result.audit_entries_loaded}{capped_meta}{orphan_meta}</div>
-<div class="{banner_class}"><strong>Status: {status_text}</strong> · {result.matches}/{result.rows_compared} match ({match_rate}%) · {mismatch_summary}{orphan_banner} · perfect_match=<code>{perfect_match_str}</code></div>
+<div class="{banner_class}"><strong>Status: {status_text}</strong> · {result.matches}/{result.rows_compared} match ({rate_text}) · {mismatch_summary}{orphan_banner} · perfect_match=<code>{perfect_match_str}</code></div>
 <table>
 <thead><tr><th>#</th><th>Counterparty</th><th>ML says</th><th>FinLang says</th><th>Rule matched</th></tr></thead>
 <tbody>

@@ -27,6 +27,8 @@ amount = abs(credit) - abs(debit)
 - Debit-only → `-abs(debit)`  
 - Credit-only → `+abs(credit)`  
 - Both empty → `0`
+- Two nonzero legs are netted using their source digits before writing the numeric amount. For example, a credit of 0.30 less a debit of 0.20 can match `amount == 0.10`.
+- Boolean words, infinity and amounts that would lose precision in numeric output count as invalid payments. The usual drop limit or `--strict-parse` applies.
 - A nonempty leg that cannot be read, such as `N/A`, counts as an invalid amount for the whole payment. The run reports it in the dropped-row count. A large net amount that the numeric output column cannot write at its original precision also counts as invalid.
 - For a quoted debit of `"1,234.56"`, use `--thousands ,` to read the amount as `-1234.56`.
 
@@ -73,7 +75,7 @@ Use audit mode to confirm synthesis is correct:
 ```bash
 finlang --audit amounts_check.json --audit-mode full ...
 ```
-Review the `changes` field to see synthesized amounts.
+Read the output CSV’s `amount` alongside its original debit and credit. Audit `changes` records the fields written by rules.
 
 ---
 

@@ -32,6 +32,7 @@
         <div id="file_row">
           <label for="raw_csv">Transactions CSV</label>
           <input type="file" id="raw_csv" accept=".csv">
+          <label><input type="checkbox" id="input_safe_text"> Read a spreadsheet-safe FinLang export</label>
           <label for="g_rules_mode">Rules to check coverage of</label>
           <select id="g_rules_mode">
             <option value="file">A .fin file from your computer</option>
@@ -45,6 +46,7 @@
             <summary>I already have a categorised output file</summary>
             <label for="cat_csv">categorized.csv (from Categorise, under downloads)</label>
             <input type="file" id="cat_csv" accept=".csv">
+            <label><input type="checkbox" id="cat_safe_text" checked> This export uses spreadsheet-safe text</label>
           </details>
         </div>
         <label for="min_count">Only counterparties appearing at least</label>
@@ -53,10 +55,12 @@
         </div>
         <div style="margin-top:18px"><button type="button" class="primary" id="discover" disabled>Find gaps</button></div>
         <div id="spin">Working&hellip;</div>
+        <div class="why" id="input_notice" role="status" hidden></div>
         <div id="g_err" class="err" role="alert" hidden></div>
       </div>
 
       <div class="card step" id="s_cands">
+        <div id="cand_source" class="why"></div>
         <div class="t" data-n="2">What no rule claimed <span id="cand_n" style="color:var(--amber);margin-left:6px;font-weight:600"></span></div>
         <div style="margin:6px 0 10px;font-size:14px">
           Tick: <button type="button" id="tick_all" class="lnk">all</button>, <button type="button" id="tick_none" class="lnk">none</button>
@@ -96,27 +100,41 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const state = {csvText: null, cands: null, drafts: ""};
+const state = {csvText: null, cands: null, drafts: "", sourceVersion: 0};
 
 /* Handoff from a Run: run.html stashes small outputs in localStorage. Pure
    browser state (P3); big outputs use the file path instead. */
-const stash = localStorage.getItem("finlang_last_output");
-if (stash){
-  state.csvText = stash;
+const params = new URLSearchParams(location.search);
+const requestedRun = params.get("run"), manualUpload = params.get("upload") === "1";
+let handoff;
+try {
+  handoff = JSON.parse(localStorage.getItem("finlang_last_handoff") || "null");
+  if (!handoff && !requestedRun) {
+    const csv = localStorage.getItem("finlang_last_output");  // up to 0.9.2
+    if (csv) handoff = {...JSON.parse(localStorage.getItem("finlang_last_run_desc") || "{}"), csv};
+  }
+} catch(e){ /* A fresh upload is available when storage is inaccessible. */ }
+function inputNotice(msg){
+  $("input_notice").textContent = msg || ""; $("input_notice").hidden = !msg;
+}
+if (manualUpload) {
+  $("cat_csv").closest("details").open = true;
+  inputNotice("Select the categorized.csv downloaded from your run.");
+} else if (handoff && (!requestedRun || requestedRun === handoff.id)){
+  state.sourceName = handoff.input || "Last categorised output";
+  state.csvText = handoff.csv; state.rulesDesc = handoff.rules; state.sourceNotice = handoff.notice;
+  state.outputSafeText = handoff.safeText !== false;
   $("handoff").style.display = "block";
   $("file_row").style.display = "none";
-  $("handoff_n").textContent = Math.max(0, flCsvRows(stash).length - 1);
-  // provenance: gaps only mean anything relative to the rules that ran, so
-  // say which run this output came from. The rebuilt banner keeps id="handoff_n":
-  // the fresh-file path writes the row count there (it threw when the id was lost).
-  try {
-    const d = JSON.parse(localStorage.getItem("finlang_last_run_desc") || "null");
-    if (d) state.rulesDesc = d.rules;
-    if (d) $("handoff").querySelector(".src").innerHTML =
-      `&#10003; carried over from your last categorise run (<span id="handoff_n">${$("handoff_n").textContent}</span> rows)` +
-      `<div style="color:var(--ink-2);font-weight:400;margin-top:3px">${esc(d.input)}, against ` +
-      `<b style="color:var(--amber)">${esc(d.rules)}</b>, ${esc(d.when)}</div>`;
-  } catch(e){}
+  $("handoff_n").textContent = Math.max(0, flCsvRows(state.csvText).length - 1);
+  if (handoff.input) {
+    const source = document.createElement("div");
+    source.textContent = handoff.input + ", against " + handoff.rules + ", " + handoff.when;
+    $("handoff").querySelector(".src").append(source);
+  }
+  inputNotice(state.sourceNotice);
+} else if (requestedRun) {
+  inputNotice("This run is no longer stored here. Select its downloaded categorized.csv.");
 }
 /* a dimmed step is also out of reach: inert until it is switched on */
 document.querySelectorAll(".card.step").forEach(el => {
@@ -124,22 +142,46 @@ document.querySelectorAll(".card.step").forEach(el => {
   sync();
   new MutationObserver(sync).observe(el, {attributes: true, attributeFilter: ["class"]});
 });
+function clearSource(){
+  state.sourceVersion++;
+  state.csvText = null; state.sourceName = ""; state.sourceNotice = ""; state.rulesDesc = null;
+  inputNotice("");
+}
 $("clear_handoff").onclick = () => {
-  state.csvText = null;
+  clearSource();
+  $("cat_csv").value = "";
+  // Keep the chosen raw file available for a rerun with different rules.
   $("handoff").style.display = "none";
   $("file_row").style.display = "";
   gate();
 };
 $("cat_csv").onchange = async e => {
-  state.csvText = e.target.files[0] ? await e.target.files[0].text() : null;
+  const file = e.target.files[0];
+  clearSource();
+  if (file) $("raw_csv").value = "";
   gate();
+  if (!file) return;
+  try {
+    const text = await file.text();
+    if ($("cat_csv").files[0] === file) {
+      state.csvText = text; state.sourceName = file.name; state.outputSafeText = $("cat_safe_text").checked; gate();
+    }
+  } catch(e){ if ($("cat_csv").files[0] === file) showErr("Could not read " + file.name + ": " + e.message); }
 };
+$("cat_safe_text").onchange = () => { if ($("cat_csv").files.length) state.outputSafeText = $("cat_safe_text").checked; };
 $("g_rules_mode").onchange = e => {
   $("g_rules_file_row").style.display = e.target.value==="file" ? "" : "none";
   $("g_rules_pack_row").style.display = e.target.value==="pack" ? "" : "none";
   gate();
 };
-["raw_csv","g_rules_file"].forEach(id => $(id).onchange = gate);
+$("raw_csv").onchange = () => {
+  if ($("raw_csv").files.length) {
+    $("cat_csv").value = "";
+    clearSource();
+  }
+  gate();
+};
+$("g_rules_file").onchange = gate;
 fetch("/rulepacks").then(r=>r.json()).then(b=>{
   const s = $("g_include_pack");
   b.packs.forEach(p => s.add(new Option(`${p.name} — ${p.file}`, p.name)));
@@ -178,6 +220,8 @@ $("discover").onclick = async () => {
   // mid-run turned "none at 2" into "every row was claimed" - Codex re-check)
   const runMin = Math.max(1, Math.floor(Number($("min_count").value)) || 1);
   $("min_count").value = runMin;
+  const sourceVersion = state.sourceVersion, sourceName = state.sourceName || runRaw;
+  let csv = state.csvText, protectedText = state.outputSafeText, notice = state.sourceNotice;
   const runDesc = runRules==="pack" ? `bundled pack: ${$("g_include_pack").value}`
                 : runRules==="draft" ? "your Workbench draft"
                 : ($("g_rules_file").files[0] || {}).name || "a .fin file";
@@ -189,13 +233,15 @@ $("discover").onclick = async () => {
     // No categorised output in hand? Make one right here: run the chosen rules
     // over the chosen data via /process (audit off - only categories matter for
     // gap-finding), then discover on what came back. One engine, two calls.
-    if (!state.csvText && rawReady()){
+    if (!csv && rawReady()){
       const fp = new FormData();
       fp.append("input_csv", $("raw_csv").files[0]);
       const m = $("g_rules_mode").value;
       if (m==="file") fp.append("rules", $("g_rules_file").files[0]);
       else if (m==="draft") fp.append("rules", draftRules(), "workbench_draft.fin");
       else fp.append("include_pack", $("g_include_pack").value);
+      if ($("input_safe_text").checked) fp.append("input_safe_text", "true");
+      fp.append("output_text_format", "reversible");
       fp.append("audit_mode", "none");
       fp.append("return_audit", "false");
       const rp = await fetch("/process", {method:"POST", body:fp});
@@ -208,23 +254,31 @@ $("discover").onclick = async () => {
           : ""));
         return;
       }
-      state.csvText = bp.output_csv;
-      const rulesDesc = runDesc;
-      state.rulesDesc = rulesDesc;
-      $("handoff").style.display = "block";
-      $("file_row").style.display = "none";
-      $("handoff_n").textContent = Math.max(0, flCsvRows(state.csvText).length - 1);
-      $("handoff").querySelector(".src").innerHTML =
-        `&#10003; categorised just now (<span id="handoff_n">${$("handoff_n").textContent}</span> rows)` +
-        `<div style="color:var(--ink-2);font-weight:400;margin-top:3px">${esc(runRaw)}, ` +
-        `against <b style="color:var(--amber)">${esc(rulesDesc)}</b></div>`;
+      csv = bp.output_csv; protectedText = bp.output_safe_text !== false;
+      notice = flInputNotice(bp.stats || {});
+      if (sourceVersion === state.sourceVersion) {
+        state.csvText = csv; state.outputSafeText = protectedText; state.sourceNotice = notice;
+        state.sourceName = runRaw; state.rulesDesc = runDesc;
+        inputNotice(notice);
+        $("handoff").style.display = "block";
+        $("file_row").style.display = "none";
+        $("handoff_n").textContent = Math.max(0, flCsvRows(state.csvText).length - 1);
+        $("handoff").querySelector(".src").innerHTML =
+          `&#10003; categorised just now (<span id="handoff_n">${$("handoff_n").textContent}</span> rows)` +
+          `<div style="color:var(--ink-2);font-weight:400;margin-top:3px">${esc(runRaw)}, ` +
+          `against <b style="color:var(--amber)">${esc(runDesc)}</b></div>`;
+      }
     }
     const fd = new FormData();
-    fd.append("input_csv", new Blob([state.csvText], {type:"text/csv"}), "categorized.csv");
+    fd.append("input_csv", new Blob([csv], {type:"text/csv"}), "categorized.csv");
+    fd.append("input_safe_text", String(protectedText));
     fd.append("min_count", String(runMin));     // a whole number, fixed at the start
     const r = await fetch("/discover", {method:"POST", body:fd});
     const b = await flJson(r);
     if (!r.ok){ showErr(flReason(b)); return; }
+    state.candidatesSafeText = b.output_safe_text !== false;
+    $("cand_source").textContent = "Source: " + sourceName;
+    inputNotice([notice, flInputNotice(b.stats || {}) || b.stderr].filter(Boolean).join(" "));
     renderCands(b.candidates_csv || "", runMin);
   } catch(e){
     flStatus(); showErr(flUnreachable(e));
@@ -276,7 +330,7 @@ $("suggest").onclick = async () => {
   // Filter the engine's own candidates CSV down to the ticked rows - selection,
   // not interpretation. Header row passes through untouched.
   const lines = [state.cands[0]].concat(ticked.map(i => state.cands[i + 1]));
-  const csv = lines.map(r => r.map(c => /[",\n]/.test(c) ? '"' + c.replace(/"/g,'""') + '"' : c).join(",")).join("\n");
+  const csv = lines.map(r => r.map(c => /[",\r\n]/.test(c) ? '"' + c.replace(/"/g,'""') + '"' : c).join(",")).join("\n");
   $("spin").style.display = "block";
   if (state.busy) return;
   state.busy = true;
@@ -284,6 +338,7 @@ $("suggest").onclick = async () => {
   try {
     const fd = new FormData();
     fd.append("candidates_csv", new Blob([csv], {type:"text/csv"}), "candidates.csv");
+    fd.append("input_safe_text", String(state.candidatesSafeText));
     fd.append("category", $("sg_category").value || "Review");
     fd.append("prefix", $("sg_prefix").value || "SUGGEST");
     fd.append("emit_match", $("sg_match").value);

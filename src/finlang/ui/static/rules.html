@@ -194,42 +194,63 @@ $("insert").onclick = () => {
 $("dup").onclick = () => { /* keep match/set, clear nothing: user edits the pattern */
   window.scrollTo({top:0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
 };
+let fileHandle = null;
+let documentID = 0, loading = false, saving = false;
+function saveGate(){ $("save").disabled = loading || saving; }
+function newDocument(){ fileHandle = null; return ++documentID; }
+$("fname").addEventListener("input", () => { newDocument(); loading = false; saveGate(); });
 $("load").onclick = () => $("loadf").click();
 $("loadf").onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
-  $("ed").value = await f.text(); $("fname").value = f.name;
-  localStorage.setItem(DRAFT, $("ed").value); localStorage.setItem(DRAFTNAME, f.name);
-  check();
-};
-let fileHandle = null;   // File System Access: first save picks the place, later saves write there
-$("save").onclick = async () => {
-  const name = $("fname").value || "rules.fin";
-  if (window.showSaveFilePicker){
-    try {
-      if (!fileHandle){
-        fileHandle = await showSaveFilePicker({
-          suggestedName: name,
-          types: [{description: "FinLang rules", accept: {"text/plain": [".fin"]}}],
-        });
-        $("fname").value = fileHandle.name;
-        localStorage.setItem(DRAFTNAME, fileHandle.name);
-      }
-      const w = await fileHandle.createWritable();
-      await w.write($("ed").value); await w.close();
-      const v = $("verdict"); v.className = "ok"; v.style.display = "block";
-      v.textContent = `Saved to ${fileHandle.name}`;
-      return;
-    } catch(e){
-      if (e.name === "AbortError") return;   // user cancelled the picker
-      fileHandle = null;                     // permission lost etc - fall through
-    }
+  const id = newDocument();
+  e.target.value = "";
+  loading = true; saveGate();
+  try {
+    const text = await f.text();
+    if (id !== documentID) return;
+    $("ed").value = text; $("fname").value = f.name;
+    localStorage.setItem(DRAFT, text); localStorage.setItem(DRAFTNAME, f.name);
+    check();
+  } catch(e){
+    if (id === documentID) { const v = $("verdict"); v.className = "err"; v.style.display = "block"; v.textContent = "Load failed: " + e.message; }
+  } finally {
+    if (id === documentID) { loading = false; saveGate(); }
   }
-  // Firefox/Safari: no picker API - plain download
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([$("ed").value], {type:"text/plain"}));
-  a.download = name; a.click();
 };
-$("fname").addEventListener("input", () => { fileHandle = null; });  // new name = new file
+$("save").onclick = async () => {
+  if (saving || loading) return;
+  const id = documentID, name = $("fname").value || "rules.fin", text = $("ed").value;
+  if (!window.showSaveFilePicker){
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], {type:"text/plain"}));
+    a.download = name; a.click();
+    return;
+  }
+  saving = true; saveGate();
+  try {
+    const dest = fileHandle || await showSaveFilePicker({
+      suggestedName: name, types: [{description: "FinLang rules", accept: {"text/plain": [".fin"]}}],
+    });
+    if (id !== documentID) return;
+    const w = await dest.createWritable();
+    await w.write(text); await w.close();
+    if (id !== documentID) return;
+    fileHandle = dest;
+    $("fname").value = dest.name;
+    localStorage.setItem(DRAFTNAME, dest.name);
+    if (text === $("ed").value) {
+      const v = $("verdict"); v.className = "ok"; v.style.display = "block";
+      v.textContent = "Saved to " + dest.name;
+    }
+  } catch(e){
+    if (id === documentID && e.name !== "AbortError"){
+      fileHandle = null;
+      const v = $("verdict"); v.className = "err"; v.style.display = "block"; v.textContent = "Save failed: " + e.message;
+    }
+  } finally {
+    saving = false; saveGate();
+  }
+};
 $("check").onclick = check;
 /* Only the latest check of the draft as it stands may give the verdict. Each
    check takes a number and keeps the text it sent; a reply from a check that

@@ -37,6 +37,7 @@
           <input type="text" id="thousands" placeholder="(none)" maxlength="1">
           <label for="encoding">Encoding</label>
           <input type="text" id="encoding" placeholder="utf-8-sig">
+          <label><input type="checkbox" id="input_safe_text"> Read a spreadsheet-safe FinLang export</label>
           <label for="map_file">Header mapping (.json)</label>
           <input type="file" id="map_file" accept=".json">
           <span class="why">Needed if your columns aren't called date, amount, counterparty and memo.</span>
@@ -129,7 +130,7 @@ function snapshot(){
     input: $("input_csv").files[0], baseMode: $("base_mode").value, baseFile: $("base_file").files[0] || null,
     pack: $("include_pack").value, candMode: $("cand_mode").value, candFile: $("cand_file").files[0] || null,
     draft: $("cand_mode").value === "draft" ? draftRules() : null,
-    map: $("map_file").files[0] || null, dayfirst: $("dayfirst").value, decimal: $("decimal").value,
+    map: $("map_file").files[0] || null, inputSafeText: $("input_safe_text").checked, dayfirst: $("dayfirst").value, decimal: $("decimal").value,
     thousands: $("thousands").value, encoding: $("encoding").value, html: $("impact_html").checked,
   };
 }
@@ -150,6 +151,7 @@ $("f").onsubmit = async ev => {
     if (R.candMode==="file") fd.append("impact_rules", R.candFile);
     else fd.append("impact_rules", R.draft, "workbench_draft.fin");
     if (R.map) fd.append("map_file", R.map);
+    if (R.inputSafeText) fd.append("input_safe_text","true");
     if (R.dayfirst) fd.append("dayfirst","true");
     if (R.decimal) fd.append("decimal", R.decimal);
     if (R.thousands) fd.append("thousands", R.thousands);
@@ -298,6 +300,7 @@ function logTab(b){
   // locale/mapping options are forwarded to /impact, so the copyable command
   // must carry them too — otherwise a German/EU run won't reproduce.
   if (R.map) c += " --map " + fname(R.map);
+  if (R.inputSafeText) c += " --input-safe-text";
   if (R.dayfirst) c += " --dayfirst";
   if (R.decimal) c += ` --decimal ${shq(R.decimal)}`;
   if (R.thousands) c += ` --thousands ${shq(R.thousands)}`;

@@ -11,7 +11,7 @@ function flCsvRows(text){
   // an embedded newline stays ONE field instead of splitting into phantom rows.
   // The artefact users download is the engine's own output_csv, untouched.
   const rows = []; let row = [], cur = "", q = false;
-  const s = String(text).replace(/\r\n?/g, "\n");
+  const s = String(text);
   for (let i = 0; i < s.length; i++){
     const ch = s[i];
     if (q){
@@ -19,7 +19,10 @@ function flCsvRows(text){
       else cur += ch;
     } else if (ch === '"'){ q = true; }
     else if (ch === ","){ row.push(cur); cur = ""; }
-    else if (ch === "\n"){ row.push(cur); rows.push(row); row = []; cur = ""; }
+    else if (ch === "\r" || ch === "\n"){
+      if (ch === "\r" && s[i + 1] === "\n") i++;
+      row.push(cur); rows.push(row); row = []; cur = "";
+    }
     else cur += ch;
   }
   if (cur !== "" || row.length){ row.push(cur); rows.push(row); }

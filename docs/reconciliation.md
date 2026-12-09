@@ -7,6 +7,12 @@ Reconciliation compares FinLang's deterministic categorisation against an extern
 
 ---
 
+Every selected key component needs a value on both sides. Duplicate column names, including case variants, make the reference ambiguous and stop comparison. A local-date timestamp such as 13/01/2026 09:00 can supply evidence for the date order of the reference file. If no rows pair, the JSON match rate is null and the HTML says “no paired rows”.
+
+The CLI reads its own export using the selected output encoding. It compares the original text of a spreadsheet-protected result such as +Income against the external category. In a saved-file comparison an audit entry can supply the original value for a rule-written field. When reusing an output directory, the next comparison replaces the previous run’s Reconcile files, including identity diagnostics.
+
+Only one job can write to a report directory at a time. Concurrent jobs can use separate directories. The operating system releases the lock when the writer exits. Leave the small `.finlang-reports.lock` file in place between runs.
+
 ## 🎯 Quick Navigation
 
 **I want to…**

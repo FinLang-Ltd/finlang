@@ -42,6 +42,7 @@
           <input type="text" id="thousands" placeholder="(none)" maxlength="1">
           <label for="encoding">Encoding</label>
           <input type="text" id="encoding" placeholder="utf-8-sig">
+          <label><input type="checkbox" id="input_safe_text"> Read a spreadsheet-safe FinLang export</label>
           <label for="map_file">Header mapping (.json)</label>
           <input type="file" id="map_file" accept=".json">
           <span class="why">Needed if your columns aren't called date, amount, counterparty and memo.</span>
@@ -350,7 +351,7 @@ function snapshot(){
     input: $("input_csv").files[0], rulesMode: rm, rulesFile: $("rules_file").files[0] || null,
     pack: $("include_pack").value,
     draft: rm === "draft" ? new Blob([state.draftReady], {type:"text/plain"}) : null,   // the text that earned Run
-    map: $("map_file").files[0] || null, dayfirst: $("dayfirst").value, decimal: $("decimal").value,
+    map: $("map_file").files[0] || null, inputSafeText: $("input_safe_text").checked, dayfirst: $("dayfirst").value, decimal: $("decimal").value,
     thousands: $("thousands").value, encoding: $("encoding").value, audit: $("audit_mode").value,
     verify: $("verify").checked, verifyKind: $("verify_kind").value, verifyHtml: $("verify_html").checked,
     reconcile: $("reconcile").checked, ml: $("ml_csv").files[0] || null, recHtml: $("rec_html").checked,
@@ -364,6 +365,7 @@ function addRules(fd, R){
 }
 function addLocale(fd, R){
   if (R.map) fd.append("map_file", R.map);
+  if (R.inputSafeText) fd.append("input_safe_text","true");
   if (R.dayfirst) fd.append("dayfirst", "true");
   if (R.decimal) fd.append("decimal", R.decimal);
   if (R.thousands) fd.append("thousands", R.thousands);
@@ -379,6 +381,10 @@ $("f").onsubmit = async ev => {
     return;
   }
   const R = state.run = snapshot();
+  $("gapslink").style.display = "none";
+  state.resp = state.rec = state.audit = state.ledger = null;
+  banner("running", "Categorising " + R.input.name, "");
+  setTabs([]);
   state.busy = true;
   $("go").disabled = true; $("spin").style.display = "block";
   state.t0 = Date.now(); state.recTried = false;   // a failed run must not show the last run's comparison
@@ -388,6 +394,7 @@ $("f").onsubmit = async ev => {
     const fd = new FormData();
     fd.append("input_csv", R.input);
     addRules(fd, R); addLocale(fd, R);
+    fd.append("output_text_format", "reversible");  // the CSV can feed Find gaps or a later upload
     fd.append("audit_mode", R.audit);
     fd.append("return_audit", R.audit === "none" ? "false" : "true");
     if (R.verify){
@@ -487,7 +494,10 @@ function render(stopped){
     const none = L.rows.filter(r => !(r[L.ci.cat] || "").trim()).length;
     if (none) tags.push(tag("review", `${none} with no category`));
   }
-  if (L && L.nFlagged) tags.push(tag("review", `${L.nFlagged} flagged by a rule`));
+  if (L && L.nFlagged) {
+    const label = L.nRuleFlagged === L.nFlagged ? "flagged by a rule" : "with flags";
+    tags.push(tag("review", String(L.nFlagged) + " " + label));
+  }
   if (L && L.nMulti) tags.push(tag("info", state.auditMode === "lite"
       ? `${L.nMulti} changed by more than one rule` : `${L.nMulti} matched more than one rule`));
   if (p.verify_report){
@@ -561,28 +571,28 @@ function render(stopped){
   tabs.push(["run log", logTab()]);
   setTabs(tabs);
 
-  // hand the output to the Gaps screen via localStorage - browser state only
-  // (P3). Size-guarded: past ~2MB the stash is skipped and Gaps takes the
-  // downloaded categorized.csv instead.
+  // Store the data and its source together. A link from an older tab can
+  // only open that same run, even if another tab replaced the stored output.
+  const gaps = $("gapslink").querySelector("a");
+  gaps.href = "gaps.html?upload=1";
+  gaps.textContent = "Find gaps using the downloaded categorized.csv";
   try {
+    localStorage.removeItem("finlang_last_output");
+    localStorage.removeItem("finlang_last_run_desc");
+    localStorage.removeItem("finlang_last_handoff");
     if (p.output_csv.length < 2_000_000){
-      localStorage.setItem("finlang_last_output", p.output_csv);
-      // provenance for the Growth loop: WHICH rules produced this output.
-      // Gaps only mean anything relative to the rules that ran.
-      const R = state.run || {};
-      const rulesDesc = R.rulesMode === "pack" ? `bundled pack: ${R.pack}`
-                      : R.rulesMode === "draft" ? "your Workbench draft"
-                      : (R.rulesFile || {}).name || "a .fin file";
-      localStorage.setItem("finlang_last_run_desc", JSON.stringify({
-        input: (R.input || {}).name || "input.csv",
-        rules: rulesDesc,
-        when: new Date().toISOString().slice(0, 16).replace("T", " "),
+      const R = state.run;
+      const rules = R.rulesMode === "pack" ? "bundled pack: " + R.pack
+                  : R.rulesMode === "draft" ? "your Workbench draft" : R.rulesFile.name;
+      const id = crypto.randomUUID();
+      const when = new Date().toISOString().slice(0, 16).replace("T", " ");
+      localStorage.setItem("finlang_last_handoff", JSON.stringify({
+        id, csv: p.output_csv, safeText: p.output_safe_text, rules, input: R.input.name, when, notice: inputNotice
       }));
-    } else {
-      localStorage.removeItem("finlang_last_output");
-      localStorage.removeItem("finlang_last_run_desc");
+      gaps.href = "gaps.html?run=" + id;
+      gaps.textContent = "Find gaps in these results";
     }
-  } catch(e){ /* quota - the file path still works */ }
+  } catch(e){ /* The manual upload link remains usable when storage is full. */ }
   $("gapslink").style.display = "block";
   showResults();
   $("banner").focus();
@@ -630,19 +640,25 @@ function buildLedger(p, rec){
   // the last rule that matched (flag-only rules often run last). The ledger,
   // Every column and the drawer all read it from here.
   const catRule = ents => { const c = ents.filter(setsCat); return c.length ? c[c.length - 1] : null; };
-  let nFlagged = 0, nMulti = 0;
+  let nFlagged = 0, nRuleFlagged = 0, nMulti = 0;
   rows.forEach((r, i) => {
-    if (ci.flags >= 0 && (r[ci.flags] || "").trim()) nFlagged++;
+    if (ci.flags >= 0 && (r[ci.flags] || "").trim()) {
+      nFlagged++;
+      if (!capped && (byIdx.get(i) || []).some(e => e.changes && "flags" in e.changes)) nRuleFlagged++;
+    }
     if (!capped && (byIdx.get(i) || []).length > 1) nMulti++;   // unknowable once capped
   });
-  return {head, rows, ci, byIdx, mism, orph, rec: !!rec, setsCat, catRule, nFlagged, nMulti, capped,
+  return {head, rows, ci, byIdx, mism, orph, rec: !!rec, setsCat, catRule, nFlagged, nRuleFlagged, nMulti, capped,
           ok: ci.cp >= 0 && ci.cat >= 0};
 }
 
 function fmtAmt(v){
-  const x = Number(v);
-  if (v === undefined || String(v).trim() === "" || !isFinite(x)) return esc(v ?? "");
-  return (x < 0 ? "−" : "") + Math.abs(x).toLocaleString("en-GB", {minimumFractionDigits: 2, maximumFractionDigits: 6});
+  const raw = String(v ?? "").trim();
+  const parts = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(raw);
+  if (!parts) return esc(raw);  // e.g. scientific notation: keep the original precision
+  const whole = parts[2].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const fraction = (parts[3] || "").replace(/0+$/, "").padEnd(2, "0");
+  return (parts[1] === "-" ? "−" : parts[1]) + whole + "." + fraction;
 }
 
 function rowsTab(){
@@ -910,6 +926,7 @@ function logTab(){
   const rulesArg = R.rulesMode==="pack" ? ` --include-pack ${R.pack}`
      : R.rulesMode==="draft" ? " --rules workbench_draft.fin" : " --rules " + (fname(R.rulesFile)||"<your .fin>");
   let c = "finlang --input " + (fname(R.input)||"<your csv>") + rulesArg;
+  if (R.inputSafeText) c += " --input-safe-text";
   if (R.dayfirst) c += " --dayfirst";
   if (R.decimal) c += ` --decimal ${shq(R.decimal)}`;
   if (R.thousands) c += ` --thousands ${shq(R.thousands)}`;
@@ -921,7 +938,7 @@ function logTab(){
     c += " --verify-output-dir out/";
     if (R.verifyHtml) c += " --verify-html";
   }
-  c += " --output categorized.csv";
+  c += " --output categorized.csv --output-text-format reversible";
   a.push(c);
   if (state.recTried){
     let r = "finlang --input " + (fname(R.input)||"<your csv>") + rulesArg +
@@ -930,6 +947,7 @@ function logTab(){
     // the reconcile call forwards the same locale/mapping options as /process,
     // so the reconcile command must show them too (encoding added SOL-112).
     if (R.map) r += " --map " + fname(R.map);
+    if (R.inputSafeText) r += " --input-safe-text";
     if (R.dayfirst) r += " --dayfirst";
     if (R.decimal) r += ` --decimal ${shq(R.decimal)}`;
     if (R.thousands) r += ` --thousands ${shq(R.thousands)}`;

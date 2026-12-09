@@ -23,24 +23,20 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from decimal import Decimal, localcontext
-from importlib import resources
+from functools import lru_cache
+from finlang.utils.resources import BundledText, read_bundled_text
 from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
 
 
-def _load_default_bank_map_text() -> str:
-    """Load default bank.map.json from package, with robust dev-folder fallback."""
+def default_map_resource() -> BundledText:
+    """Read the packaged bank map or its source-tree fallback."""
     fname = "bank.map.json"
-    # Try packaged resource first (BOM-safe)
-    try:
-        return resources.files("finlang.mapping").joinpath(fname).read_text(encoding="utf-8-sig")
-    except Exception:
-        pass
-
     # Fallbacks
     here = Path(__file__).resolve().parents[1] / "cli"
     candidates = [
@@ -48,16 +44,13 @@ def _load_default_bank_map_text() -> str:
         here.parent / "mapping" / fname,
         here.parent / "finlang" / "mapping" / fname,
     ]
-    for p in candidates:
-        if p.exists():
-            return p.read_text(encoding="utf-8-sig")
-    return "{}"
+    return read_bundled_text("finlang.mapping", fname, candidates) or BundledText("{}", None)
 
 
-def load_header_map(path: str | None = None) -> dict:
+def load_header_map(path: str | None = None, *, default_resource: BundledText | None = None) -> dict:
     """Read a custom map or the packaged bank map."""
     if path is None:
-        text = _load_default_bank_map_text()
+        text = (default_resource or default_map_resource()).text
         if not text.strip():
             return {}
     else:
@@ -190,13 +183,47 @@ def apply_header_map(df: pd.DataFrame, mapping: dict, *, headless: bool) -> pd.D
 _CURRENCY_NBSP_RE = re.compile("[£€$¥₹\u00A0\u202F]")
 
 
+def _bank_magnitude(value, decimal, thousands):
+    """Recover source digits after the bank number grammar has accepted the cell."""
+    text = str(value).strip().replace("\u2212", "-")
+    text = re.sub(r"(?i)(?:CR|CRED|CREDIT|DR|DEB|DEBIT)\.?\s*$", "", text)
+    if thousands:
+        text = text.replace(thousands, "")
+    text = _CURRENCY_NBSP_RE.sub("", text).replace(decimal or ".", ".")
+    return Decimal(text.strip("()+- ") or "0").copy_abs()
+
+
 def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.Series:
+    """Preserve signed amounts' source precision or mark unrepresentable values invalid."""
+    values = _parse_numbers(series, decimal, thousands)
+    text = series.astype("string").fillna("").str.strip()
+    sensitive = values.notna() & (text.str.len().gt(14) | text.str.contains("[eE]", regex=True))
+    for i in series.index[sensitive]:
+        # For these values pandas can round an otherwise representable float,
+        # or move a valid decimal/integer onto its neighbour.
+        if not math.isfinite(values.at[i]):
+            continue
+        magnitude = _bank_magnitude(text.at[i], decimal, thousands)
+        exact = magnitude.copy_negate() if values.at[i] < 0 else magnitude
+        if Decimal(str(values.at[i])) == exact:
+            continue
+        rounded = float(exact)
+        if math.isfinite(rounded) and Decimal(str(rounded)) == exact:
+            values.at[i] = rounded
+        else:
+            values.at[i] = pd.NA
+    return values
+
+
+def _parse_numbers(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.Series:
     """Optimized number conversion with locale hardening (Synchronized)."""
     # Already numeric -> done
     if pd.api.types.is_numeric_dtype(series.dtype):
         return pd.to_numeric(series, errors="coerce")
 
     s = series.astype(str).str.strip()
+    # pandas can accept a valid number followed by a NUL as if the cell ended there.
+    s = s.mask(s.str.contains("\x00", regex=False, na=False), "")
     if decimal in (".", None) and not thousands:
         plain = pd.to_numeric(s, errors="coerce")
         if (plain.notna() | s.eq("")).all():
@@ -275,30 +302,19 @@ def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.
 
 def amount_from_legs(frame: pd.DataFrame, decimal: str, thousands: str | None) -> pd.Series:
     """Net the two mapped bank legs using the input file's number format."""
-    def original_magnitude(name, index):
-        if name not in frame:
-            return Decimal(0)
-        # These legs have already passed numeric validation. Recover their
-        # original digits before taking the magnitude or subtracting.
-        text = str(frame.at[index, name]).strip().replace("\u2212", "-")
-        text = re.sub(r"(?i)(?:CR|CRED|CREDIT|DR|DEB|DEBIT)\.?\s*$", "", text)
-        if thousands:
-            text = text.replace(thousands, "")
-        text = _CURRENCY_NBSP_RE.sub("", text).replace(decimal or ".", ".")
-        return Decimal(text.strip("()+- ") or "0").copy_abs()
+    @lru_cache(maxsize=2048)
+    def original_magnitude(value):
+        return _bank_magnitude(value, decimal, thousands)
 
+    sensitive = pd.Series(False, index=frame.index)
     def magnitude(name):
         if name not in frame:
             return pd.Series(0, index=frame.index)
         text = frame[name].astype("string").fillna("").str.strip()
-        values = _to_number(text, decimal, thousands).abs()
-        if pd.api.types.is_float_dtype(values):
-            # A long fractional bank amount can fall just below a half-cent.
-            # pandas.to_numeric can move it across that boundary. Re-read only
-            # long values; large legs are subtracted exactly below.
-            precise = text.str.len().gt(15) & values.lt(2**45)
-            for i in frame.index[precise]:
-                values.at[i] = float(original_magnitude(name, i))
+        values = _parse_numbers(text, decimal, thousands).abs()
+        # A long mantissa or exponent can round to another banking value
+        # before netting. Recover both legs together for those transactions.
+        sensitive.loc[text.str.len().gt(14) | text.str.contains(r"[eE][+-]?\d", regex=True)] = True
         return values.mask(text.eq(""), 0).replace(float("inf"), float("nan"))
 
     credit, debit = magnitude("credit"), magnitude("debit")
@@ -307,23 +323,40 @@ def amount_from_legs(frame: pd.DataFrame, decimal: str, thousands: str | None) -
     # Rounding either leg before subtraction can change the net by a cent.
     # A negative magnitude also signals abs() overflowing at the signed minimum.
     large = ((credit >= 2**45) | (debit >= 2**45) | (credit < 0) | (debit < 0)) & net.notna()
-    if not large.any():
+    # Two nonzero fractional legs can lose a cent-boundary match even at
+    # ordinary amounts: 0.30 - 0.20 must compare equal to a direct 0.10.
+    both = credit.ne(0) & debit.ne(0) & net.notna() if pd.api.types.is_float_dtype(net) else False
+    exact_rows = large | both | (sensitive & net.notna())
+    if not exact_rows.any():
         return net
 
     amounts = net.astype("string").str.replace(r"\.0+$", "", regex=True)
     exact_values = {}
-    for i in frame.index[large]:
-        cr, dr = original_magnitude("credit", i), original_magnitude("debit", i)
-        with localcontext() as context:
-            context.prec = max(28, cr.adjusted() + 4, dr.adjusted() + 4)
-            exact = cr - dr
+    for i in frame.index[exact_rows]:
+        cr = original_magnitude(frame.at[i, "credit"]) if "credit" in frame else Decimal(0)
+        dr = original_magnitude(frame.at[i, "debit"]) if "debit" in frame else Decimal(0)
+        if not dr or not cr:
+            exact = cr if not dr else dr.copy_negate()
+        elif cr == dr:
+            exact = Decimal(0)
+        elif (not float(cr) or not float(dr)):
+            # Unequal nonzero legs below the supported numeric range cannot
+            # be subtracted and emitted without losing source precision.
+            amounts.at[i] = pd.NA
+            continue
+        else:
+            with localcontext() as context:
+                context.prec = max(28, max(cr.adjusted(), dr.adjusted()) - min(cr.as_tuple().exponent, dr.as_tuple().exponent) + 2)
+                exact = cr - dr
         exact_values[i] = exact
         amounts.at[i] = str(int(exact)) if exact == exact.to_integral_value() else str(exact)
 
     converted = pd.to_numeric(amounts, errors="coerce")
     if pd.api.types.is_float_dtype(converted):
         # Keep the already-parsed small nets when the large results need floats.
-        converted.loc[~large] = net.loc[~large]
+        converted.loc[~exact_rows] = net.loc[~exact_rows]
+        for i, exact in exact_values.items():
+            converted.at[i] = float(exact)
     for i, exact in exact_values.items():
         # A mixed numeric column can require a float even when this row is an
         # integer. Reject this payment if the CSV would publish a different sum.

@@ -2,7 +2,7 @@
 > **Applies to:** FinLang Engine v0.6.4+  
 > **Status:** Commercial  
 > **Version:** 1.0.0  
-> **Total Rules:** 92  
+> **Total Rules:** 101\
 > **Last tested:** v0.7.2
 
 The Banking Pack provides a deterministic logic layer for normalizing global and UK banking data. It consists of three specialized rule files.
@@ -13,15 +13,15 @@ The Banking Pack provides a deterministic logic layer for normalizing global and
 
 | Rule File | Rules | Purpose |
 |:----------|:------|:--------|
-| `Banking.ReconcileHeuristics.fin` | 56 | Core transaction type classification & UK Rails |
-| `Banking.BankFees.fin` | 26 | Separation of fees, interest, and operational costs |
+| `Banking.ReconcileHeuristics.fin` | 62 | Core transaction type classification & UK Rails |
+| `Banking.BankFees.fin` | 29 | Separation of fees, interest, and operational costs |
 | `Banking.DuplicateHeuristics.fin` | 10 | Identification of reversals, corrections, and duplicates |
-| **Total** | **92** | |
+| **Total** | **101** | |
 
 ---
 
 ## 1. Reconcile Heuristics
-**File:** `banking/Banking.ReconcileHeuristics.fin` (56 rules)
+**File:** `banking/Banking.ReconcileHeuristics.fin` (62 rules)
 
 Handles the normalization of transaction types, payment rails, and neobank funding flows.
 
@@ -35,7 +35,7 @@ Handles the normalization of transaction types, payment rails, and neobank fundi
 ---
 
 ## 2. Bank Fees & Interest
-**File:** `banking/Banking.BankFees.fin` (26 rules)
+**File:** `banking/Banking.BankFees.fin` (29 rules)
 
 Separates operational finance costs from actual spending.
 

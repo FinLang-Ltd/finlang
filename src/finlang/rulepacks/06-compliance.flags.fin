@@ -1,16 +1,16 @@
 # Compliance-style flags — non-destructive (flags only).
-# NOTE: current grammar supports ==, ~, and numeric range 'in'. No date comparisons yet.
+# The outer endpoints cover every finite amount supported by the numeric column.
 
 rule "Flag: Large Transaction (Debit >= 500)" {
   match:
-    - amount in -1000000..-500
+    - amount in -1.7976931348623157e308..-500
   set:
     - flags += "LargeTxn"
 }
 
 rule "Flag: Large Transaction (Credit >= 500)" {
   match:
-    - amount in 500..1000000
+    - amount in 500..1.7976931348623157e308
   set:
     - flags += "LargeTxn"
 }

@@ -172,3 +172,5 @@ Re-run `finlang-discover` to measure coverage improvement.
 - [Flags](flags.md) — Canonical formats
 
 © FinLang Ltd
+
+When discovering gaps from a protected FinLang export, pass `--input-safe-text`. An impossible `--since-date` or invalid drop threshold stops discovery. An exact suggestion is skipped only when an existing unconditional merchant rule already assigns a category. With `--overwrite`, an empty result clears an existing draft.

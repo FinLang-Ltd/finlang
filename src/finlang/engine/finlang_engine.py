@@ -27,6 +27,7 @@ import sys
 import re
 import pandas as pd
 from typing import List, Dict, Any, Tuple
+from decimal import Decimal, InvalidOperation
 import math # Required for isnan/isinf check (RC1a Polish)
 
 CANON_FIELDS_MATCH = {"counterparty", "amount", "category", "flags", "status", "memo"}
@@ -83,28 +84,29 @@ def _unescape_quoted(s: str) -> str:
         return inner
     return s
 
-def _parse_range(value: str) -> Tuple[float, float]:
+def _amount_bound(raw: str):
+    """Keep integer thresholds exact and reject non-finite rule values."""
+    try:
+        exact = Decimal(raw)
+        if not exact.is_finite() or not math.isfinite(float(exact)):
+            raise ValueError
+    except (ValueError, InvalidOperation, OverflowError):
+        raise ValueError(f"Invalid finite numeric amount {raw!r}") from None
+    if exact == exact.to_integral_value():
+        return int(exact)
+    value = float(exact)
+    return value if Decimal(str(value)) == exact else exact
+
+
+def _parse_range(value: str):
     parts = re.split(r"\s*\.\.\s*", value.strip())
     if len(parts) != 2:
         raise ValueError("Range must be 'low..high'")
-    try:
-        # We rely on float() conversion as the baseline; NaN/Inf checks happen during mask application if needed
-        low, high = float(parts[0]), float(parts[1])
-    except ValueError:
-        raise ValueError(f"Invalid numeric range values in '{value}'")
-        
+    low, high = (_amount_bound(part) for part in parts)
     if low > high:
         raise ValueError("Range low > high")
     return low, high
 
-def _looks_number(s: str) -> bool:
-    """Check if a string can be safely converted to a float (excluding NaN/Inf)."""
-    try:
-        f = float(s)
-        # (RC1a Polish): Exclude NaN (f != f) and Inf for practical financial comparisons
-        return (f == f) and (f != float('inf')) and (f != float('-inf'))
-    except Exception:
-        return False
 
 def _wildcard_to_regex(pattern: str) -> str:
     escaped = re.escape(pattern).replace(r"\*", ".*")
@@ -130,7 +132,10 @@ def parse_condition(condition: str) -> Tuple[str, str, Any]:
              raise ValueError(f"Operator 'in' (range) is only valid for 'amount', not '{field}'")
         low, high = _parse_range(_unescape_quoted(raw))
         return field, op, (low, high)
-    return field, op, _unescape_quoted(raw)
+    value = _unescape_quoted(raw)
+    if field == "amount" and op == "==":
+        _amount_bound(value)
+    return field, op, value
 
 def parse_action(action: str) -> Tuple[str, str, Any]:
     """Parse a single action into (field, operator, value)."""
@@ -157,6 +162,10 @@ def parse_action(action: str) -> Tuple[str, str, Any]:
         raise TypeError(f"Operator '+=' (append) is only valid for text fields, not '{field}'.")
 
     val = _unescape_quoted(raw_value)
+    if field == "exclude" and str(val).lower() == "no":
+        val = "false"  # accepted by existing Workbench rulebooks
+    if field == "exclude" and str(val).lower() not in ("true", "false"):
+        raise ValueError("exclude must be true or false")
 
     # v0.7.3: Flags are atomic tokens — whitespace causes silent split/dedup corruption
     if field == "flags" and re.search(r"\s", val):
@@ -184,6 +193,27 @@ def _get_str_col(df: pd.DataFrame, col: str, cache: Dict[str, pd.Series]) -> pd.
         cache[ckey] = df[col].fillna("").astype(str)
     return cache[ckey]
 
+def _amount_comparison(series, low, high):
+    if pd.api.types.is_integer_dtype(series):
+        # Keep thresholds in the integer domain. NumPy would promote mixed
+        # integer/float comparisons and conflate adjacent large integers.
+        lower, upper = math.ceil(low), math.floor(high)
+        lo, hi = series.min(), series.max()
+        if pd.isna(lo) or lower > int(hi) or upper < int(lo):
+            return pd.Series(False, index=series.index)
+        return series.between(max(lower, int(lo)), min(upper, int(hi)))
+
+    lower, upper = float(low), float(high)
+    mask = series.between(lower, upper)
+    # If a written bound sits between adjacent floats, only an exact tie
+    # with the rounded bound can have the wrong inclusive result.
+    if Decimal(str(lower)) < Decimal(str(low)):
+        mask &= series.ne(lower)
+    if Decimal(str(upper)) > Decimal(str(high)):
+        mask &= series.ne(upper)
+    return mask
+
+
 def get_condition_mask(condition: str, df: pd.DataFrame, cache: Dict[str, pd.Series]) -> pd.Series:
     """Calculate the boolean mask for a single condition."""
     try:
@@ -199,18 +229,9 @@ def get_condition_mask(condition: str, df: pd.DataFrame, cache: Dict[str, pd.Ser
 
         if op == "==":
             if field == "amount":
-                # (RC1a Polish): Validate input robustness (NaN/Inf)
-                if not isinstance(value, (int, float)) and not _looks_number(value):
-                    # _looks_number ensures non-NaN/Inf
-                    raise TypeError(f"'amount ==' needs numeric (non-NaN/Inf), got '{value}'")
-                
-                fv = float(value)
-                # (RC1a Polish): Redundant safety check for NaN (though _looks_number handles it)
-                if math.isnan(fv):
-                    raise TypeError("'amount == NaN' is not a valid condition")
+                bound = _amount_bound(value)
+                return _amount_comparison(df[col], bound, bound)
 
-                return df[col] == fv
-            
             # Case-insensitive exact match for text fields
             lower = _get_lower_col(df, col, cache)
             return lower == str(value).lower()
@@ -249,10 +270,7 @@ def get_condition_mask(condition: str, df: pd.DataFrame, cache: Dict[str, pd.Ser
 
         if op == "in" and field == "amount":
             low, high = value
-            # (RC1a Polish): Check range boundaries for NaN/Inf.
-            if math.isnan(low) or math.isnan(high) or math.isinf(low) or math.isinf(high):
-                 raise TypeError(f"'amount in' range boundaries cannot be NaN or Inf, got {low}..{high}")
-            return df[col].between(low, high)
+            return _amount_comparison(df[col], low, high)
 
         # Should be unreachable due to parse_condition validation
         raise ValueError(f"Internal Error: Unsupported operation '{op}' for field '{field}'")
