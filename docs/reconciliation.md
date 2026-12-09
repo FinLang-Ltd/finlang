@@ -19,7 +19,7 @@ Only one job can write to a report directory at a time. Concurrent jobs can use 
 - [Understand when reconcile fits my workflow](#-when-to-use) → Bidirectional When / When NOT
 - [Choose how rows are paired](#choose-how-rows-are-paired) → three options, required columns, duplicate transactions
 - [Walk through a working example](#-worked-example-the-cayman-scenario) → 15-row Cayman demo
-- [Try other flag combinations](#-variations) → Minimal, JSON-only, multi-field, verify+reconcile
+- [Try other flag combinations](#️-variations) → Minimal, JSON-only, multi-field, verify+reconcile
 - [Read the report artefacts](#-output-anatomy) → JSON, CSV, HTML breakdown
 - [Wire reconciliation into CI/CD](workflows.md#-reconciliation-workflow) → Pattern in workflows.md
 
@@ -50,7 +50,7 @@ Only one job can write to a report directory at a time. Concurrent jobs can use 
 
 | Workbench option | Pairing and checks | Row counts | CLI alignment flags |
 |---|---|---|---|
-| **Row by row** (default) | Row 1 with row 1, row 2 with row 2. Only categories are compared; the same transactions in the same order are assumed. Dates, amounts and counterparties are not checked. | Must be equal | Neither alignment flag |
+| **Row by row** (default) | Row 1 with row 1, row 2 with row 2. Categories are compared by default; the same transactions in the same order are assumed. Dates, amounts and counterparties are not checked. | Must be equal | Neither alignment flag |
 | **Row by row, checking each pair is the same transaction** | Still pairs by row position. First checks your chosen columns at every position; any difference stops the comparison before categories are compared. Rows are not rearranged. | Must be equal | `--reconcile-identity-fields date,amount,counterparty` |
 | **Match on key columns** | Finds the matching transaction anywhere in the other file using your chosen columns, then compares categories. Rows present in only one file are listed separately. Duplicate keys within either file stop the entire comparison. | Can differ | `--reconcile-key date,amount,counterparty` |
 
@@ -73,7 +73,7 @@ For the Workbench and the CLI's default category comparison, the other system's 
 
 The Workbench's starting selection is `date,amount,counterparty` for both checking and key matching; you can change it. On the CLI, explicitly supply the fields to the chosen alignment flag. These identify or check the transaction pair; the category is compared afterwards. The CLI can also compare other outcome fields using `--reconcile-fields`, which defaults to `category` and requires each comparison field in both outputs.
 
-**Column order never matters.** Headers are found by name. Row order matters for the first two options; only key matching searches across row positions. Matching normalises amounts numerically, dates as dates and other fields as text ignoring case and surrounding whitespace. The compared fields themselves, such as `category`, must match exactly, and case counts. See the [CLI usage](#-cli-usage) section for date conventions and the full normalisation contract.
+**Column order never matters.** Headers are found by name. Row order matters for the first two options; only key matching searches across row positions. Matching normalises amounts numerically, dates as dates and other fields as text ignoring case and surrounding whitespace. Categories are case-sensitive after trimming surrounding whitespace. See the [CLI usage](#️-cli-usage) section for date conventions and the full normalisation contract.
 
 ### Duplicate transactions in key mode
 
