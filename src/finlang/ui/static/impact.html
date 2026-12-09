@@ -188,17 +188,21 @@ function showResults(){
 function render(){
   const b = state.resp, s = b.summary || {};
   const changed = b.stats.behavioural_changes_found;
+  const sameOutcome = s.rows_compared != null && s.behavioural_changed != null
+    ? s.rows_compared - s.behavioural_changed : null;
+  const creditNote = s.attribution_changed
+    ? ` Only the credited rule changes on ${s.attribution_changed} ${s.attribution_changed === 1 ? "row" : "rows"}.` : "";
   const inputNotice = flInputNotice(b.stats);
   if (changed)
     banner("findings", `${s.behavioural_changed ?? "Some"} row(s) change behaviour: review before switching`,
-      `${s.rows_stable ?? "?"} of ${s.rows_compared ?? "?"} stay the same.` +
+      `${sameOutcome ?? "?"} of ${s.rows_compared ?? "?"} keep the same outcome.` + creditNote +
       (s.status ? ` Status: ${s.status}.` : "") + (inputNotice ? ` ${inputNotice}` : ""));
   else
     banner(inputNotice ? "findings" : "clean", "No behavioural changes",
-      `${s.rows_compared ?? "?"} rows compared. Differences in which rule gets the credit, if any, are listed below and never count as a change.` +
+      `${s.rows_compared ?? "?"} rows compared.` + creditNote +
       (inputNotice ? ` ${inputNotice}` : ""));
 
-  const tabs = [["summary", sumTab(b)]];
+  const tabs = [["summary", sumTab(b, sameOutcome)]];
   if (b.changes_csv && b.changes_csv.trim()) tabs.push(["changes", csvTab(b.changes_csv)]);
   if (b.report_html) tabs.push(["impact report",
     `<iframe sandbox="" srcdoc="${b.report_html.replace(/&/g,"&amp;").replace(/"/g,"&quot;")}"></iframe>`]);
@@ -208,12 +212,12 @@ function render(){
   showResults();
   $("banner").focus();
 }
-function sumTab(b){
+function sumTab(b, sameOutcome){
   const s = b.summary || {};
   let h = "";
-  if (s.rows_compared != null)
+  if (sameOutcome != null)
     h += flDonut(
-      [{label: "stay the same", value: s.rows_stable || 0, color: "#3ad6a5"},
+      [{label: "same outcome", value: sameOutcome, color: "#3ad6a5"},
        {label: "change behaviour", value: s.behavioural_changed || 0, color: "#f5b544"}],
       {title: `${s.rows_compared} rows compared`,
        centre: `${s.behavioural_changed || 0}`});

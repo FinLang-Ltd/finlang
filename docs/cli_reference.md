@@ -46,6 +46,10 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 
 FinLang reads each payment independently. With month-first selected, `13/01/2026` counts as an invalid date. With day-first selected, it means 13 January. A clock time, a year alone or a month without a day is incomplete. Invalid dates count toward `--fail-threshold`.
 
+When upgrading from 0.9.2, set `--dayfirst` for UK-style bank files. Older runs could infer day-first from the first payment. In 0.9.3, sorting the file cannot change how a payment date is read.
+
+An English weekday can precede a date, as in `Monday, 2026-01-05` or `Mon 05/01/2026`. The date numbers follow the selected order. Six digits use `MMDDYY` by default or `DDMMYY` with `--dayfirst`. For example, `050126` means 1 May or 5 January 2026 respectively. An explicit `--date-format` applies to the whole cell, including a weekday when present.
+
 ### Flags
 
 | Flag                     | Description                                                  |
@@ -256,7 +260,7 @@ finlang --input data.csv --output clean.csv --rules rules.fin \
 echo "Exit code: $?"
 ```
 
-> **Note:** When `--strict-parse` is enabled, the threshold is forced to `0.0` (any dropped row is fatal).
+> **Note:** The drop rate includes records with extra CSV columns and records with an invalid date or amount. With `--strict-parse`, a single rejected record stops the run. Short records can omit trailing optional fields.
 
 This is useful in CI/CD pipelines to catch data quality issues early.
 

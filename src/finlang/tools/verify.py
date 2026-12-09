@@ -17,7 +17,8 @@ Two modes:
   - fast: fingerprint comparison only
   - full: fingerprint + field-by-field comparison
 
-Completely decoupled from the engine — reads finished input/output CSVs.
+Reads finished input/output CSVs. Header mapping and date conventions match the importer.
+Bank amounts are parsed independently from the original text.
 """
 
 import codecs
@@ -25,16 +26,18 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import time
 import warnings
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import NamedTuple, List, Optional
 
 import pandas as pd
 
-from finlang.mapping.bank import amount_from_legs, load_header_map, normalize_header_map, source_headers
+from finlang.mapping.bank import load_header_map, normalize_header_map, source_headers
 from finlang.utils.dates import parse_input_date, parse_input_dates
 
 
@@ -88,17 +91,9 @@ _CR_STRIP_RE = re.compile(r"(?i)\s*(?:CR|CRED|CREDIT)\.?\s*$")
 _DR_STRIP_RE = re.compile(r"(?i)\s*(?:DR|DEB|DEBIT)\.?\s*$")
 
 
-def _normalize_amount_string(amount: str, decimal: str = ".", thousands: Optional[str] = None) -> str:
-    """Normalize a raw amount string to .2f, mirroring engine _to_number logic.
-
-    Handles: Unicode minus, trailing minus, CR/DR suffixes, accounting parens,
-    currency symbol stripping, thousands removal, decimal swap.
-    This ensures input fingerprints match output fingerprints even when the
-    input contains bank-format amounts like £123.45, 200CR, (50.00), etc.
-    """
+def _parse_bank_number(amount: str, decimal: str, thousands: Optional[str]) -> Optional[Decimal]:
+    """Read the original bank text independently of the importer's numeric conversion."""
     s = amount.strip()
-    if not s:
-        return s
 
     # Unicode minus → ASCII minus
     s = s.replace("\u2212", "-")
@@ -132,16 +127,47 @@ def _normalize_amount_string(amount: str, decimal: str = ".", thousands: Optiona
     if decimal and decimal != ".":
         s = s.replace(decimal, ".")
 
-    # Convert to float, apply CR/DR semantics, format to .2f
+    # Decimal accepts Unicode digits and underscores that bank import rejects.
+    if not s.isascii() or "_" in s:
+        return None
     try:
-        val = float(s)
-        if is_dr:
-            val = -abs(val)
-        elif is_cr:
-            val = abs(val)
-        return f"{val:.2f}"
-    except (ValueError, TypeError):
-        return amount.strip()
+        val = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not val.is_finite() or not math.isfinite(float(val)):
+        return None
+    if is_dr:
+        return val.copy_abs().copy_negate()
+    return val.copy_abs() if is_cr else val
+
+
+def _normalize_amount_string(amount: str, decimal: str = ".", thousands: Optional[str] = None) -> str:
+    val = _parse_bank_number(amount, decimal, thousands)
+    return amount.strip() if val is None else _amount_2dp(str(val))
+
+
+def _verify_bank_legs(frame, decimal, thousands):
+    """A missing leg contributes zero. A nonempty unreadable leg invalidates the payment."""
+    def magnitude(name):
+        if name not in frame:
+            return pd.Series(Decimal(0), index=frame.index)
+        return _map_uniques(frame[name], lambda s: _parse_bank_number(s, decimal, thousands) if s else Decimal(0))
+
+    credit, debit = magnitude("credit"), magnitude("debit")
+    cr, dr = credit.astype(float).abs(), debit.astype(float).abs()
+    net = cr - dr
+    valid = net.notna() & net.abs().ne(float("inf"))
+    text = _map_uniques(net, lambda v: f"{v:.2f}")
+    # At this magnitude a float step exceeds half a cent. Net the source digits first.
+    for i in frame.index[valid & ((cr >= 2**45) | (dr >= 2**45))]:
+        exact_cr, exact_dr = credit.at[i].copy_abs(), debit.at[i].copy_abs()
+        with localcontext() as context:
+            context.prec = max(28, exact_cr.adjusted() + 4, exact_dr.adjusted() + 4)
+            text.at[i] = f"{exact_cr - exact_dr:.2f}"
+    if not valid.all():
+        bad = frame.loc[~valid]
+        text.loc[~valid] = "debit=[" + bad.get("debit", "") + "], credit=[" + bad.get("credit", "") + "]"
+    return text, ~valid
 
 
 # Mirrors run_finlang._csv_safe_text's danger set. That write-time guard
@@ -189,10 +215,19 @@ def _amount_2dp(value: str) -> str:
     Blank or unparseable amounts (possible when the drop-rate guard removed
     a row and alignment shifted) must compare as strings, not crash float().
     """
+    raw = str(value).strip()
+    if not raw.isascii() or "_" in raw:
+        return raw
     try:
-        return f"{float(value):.2f}"
-    except (ValueError, TypeError):
-        return value.strip()
+        number = float(raw)
+        if not math.isfinite(number):
+            return raw
+        if abs(number) >= 2**45:
+            return f"{Decimal(raw):.2f}"
+        rounded = f"{number:.2f}"
+        return "0.00" if rounded == "-0.00" else rounded
+    except (ValueError, InvalidOperation):
+        return raw
 
 
 def _normalize_date_string(date: str, dayfirst: bool = False,
@@ -407,9 +442,9 @@ def run_verification(
         source_dates = df_in["date"].iloc[:row_count]
         parsed = parse_input_dates(source_dates, dayfirst=dayfirst, date_format=date_format)
         d_in = parsed.astype(str).where(parsed.notna(), source_dates)
+        invalid_leg = pd.Series(False, index=source_dates.index)
         if "debit" in df_in or "credit" in df_in:
-            amounts = amount_from_legs(df_in.iloc[:row_count], decimal, thousands)
-            a_in = _map_uniques(amounts, _amount_2dp)
+            a_in, invalid_leg = _verify_bank_legs(df_in.iloc[:row_count], decimal, thousands)
         else:
             a_in = _map_uniques(df_in["amount"].iloc[:row_count],
                                 lambda v: _normalize_amount_string(v, decimal, thousands))
@@ -426,11 +461,11 @@ def run_verification(
         fp_in = _map_uniques(d_in + "|" + a2_in + "|" + c_in, _sha16)
         fp_out = _map_uniques(d_out + "|" + a2_out + "|" + c_out, _sha16)
 
-        fp_mm = fp_in.ne(fp_out)
+        fp_mm = fp_in.ne(fp_out) | invalid_leg
         if mode == "full":
             # Field masks catch what a hash collision would hide.
             d_mm = d_in.ne(d_out)
-            a_mm = a2_in.ne(a2_out)
+            a_mm = a2_in.ne(a2_out) | invalid_leg
             c_mm = c_in.ne(c_out)
             flagged = fp_mm | d_mm | a_mm | c_mm
         else:
@@ -441,7 +476,7 @@ def run_verification(
             if fp_mm.iat[i]:
                 mismatch = {
                     "csv_row": csv_row,
-                    "reason": "fingerprint mismatch",
+                    "reason": "unreadable source debit/credit" if invalid_leg.iat[i] else "fingerprint mismatch",
                     "fingerprint_in": fp_in.iat[i],
                     "fingerprint_out": fp_out.iat[i],
                 }
@@ -508,7 +543,8 @@ def run_verification(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
         _write_report_json(result, output_dir)
-        input_rows = [{"_fingerprint": fp_in.iat[i]} for i in range(row_count)]
+        input_rows = [{"_fingerprint": fp_in.iat[i], "_status": "FAIL" if flagged.iat[i] else "PASS"}
+                      for i in range(row_count)]
         output_rows = df_out.to_dict("records")
         for i in range(row_count):
             output_rows[i]["_fingerprint"] = fp_out.iat[i]
@@ -532,7 +568,7 @@ def run_verification(
                 "amount": output_rows[i].get("amount", ""),
                 "fingerprint_in": f_in,
                 "fingerprint_out": f_out,
-                "status": "PASS" if f_in == f_out else "FAIL",
+                "status": input_rows[i]["_status"],
             })
         result = result._replace(proof_sample=tuple(sample))
 
@@ -598,7 +634,7 @@ def _write_proof_csv(input_rows, output_rows, row_count, output_dir: str) -> Non
             inp = input_rows[i]
             fp_in = inp.get("_fingerprint", "")
             fp_out = out.get("_fingerprint", "")
-            status = "PASS" if fp_in == fp_out else "FAIL"
+            status = inp["_status"]
             writer.writerow([
                 out["date"], out["amount"], out["counterparty"],
                 out["memo"], out["category"], out["flags"],

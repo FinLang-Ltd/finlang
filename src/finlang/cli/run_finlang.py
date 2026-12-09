@@ -39,8 +39,9 @@ import pandas as pd
 # from dataclasses import dataclass
 from importlib import resources
 
-from finlang.mapping.bank import _to_number, amount_from_legs, apply_header_map, load_header_map, source_headers
-from finlang.utils.csv_dates import RetryDateReadWithC, read_bank_csv
+from finlang.mapping.bank import _to_number, apply_header_map, load_header_map, source_headers
+from finlang.utils.csv_dates import RetryDateReadWithC
+from finlang.utils.csv_records import check_dropped_rows, read_bank_records
 from finlang.utils.dates import parse_input_dates
 
 # --------------------------------------------------------------------------------------
@@ -320,6 +321,7 @@ def _normalize_canonical(
     date_format: str | None,
     strict_parse: bool,      # Explicitly pass strict configuration
     fail_threshold: float,   # Explicitly pass threshold
+    structural_drops: int = 0,
 ) -> pd.DataFrame:
     """Convert to canonical types and ensure required columns exist."""
     
@@ -362,25 +364,9 @@ def _normalize_canonical(
     # rule attribution for every row past the gap (4-Jul sweep F1).
     df_out = df[~invalid_mask].copy().reset_index(drop=True)
 
-    total = len(df)
-    dropped = int(invalid_mask.sum())
-
-    if dropped:
-        print(f"-> Dropped {dropped} row(s) with invalid date/amount",
-              file=sys.stderr if headless else sys.stdout)
-
-    # Apply drop rate guard logic
-    # Threshold is 0 if strict_parse is True, otherwise use the specified fail_threshold
-    thresh = 0.0 if strict_parse else fail_threshold
-    
-    if total > 0 and (dropped / total) > thresh:
-        msg = f"FATAL: Dropped {dropped}/{total} rows during normalization (> {thresh:.2%})."
-        if strict_parse:
-            # In strict mode, any drop is a failure (thresh=0.0)
-            msg = f"Strict parse: {msg}"
-        print(msg, file=sys.stderr)
-        # Raise SystemExit to ensure non-zero exit code for validation failure
-        raise SystemExit(2)
+    check_dropped_rows(total=len(df) + structural_drops, invalid=int(invalid_mask.sum()),
+                       malformed=structural_drops, strict=strict_parse,
+                       threshold=fail_threshold, headless=headless)
 
     return df_out
 
@@ -566,26 +552,18 @@ def _read_csv_hardened(
     thousands: str | None = None,
     headless: bool = False,
     strict_parse: bool = False, # Explicitly pass strict configuration
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, int]:
     """
     Robust CSV loader. Tries native parsing (fast path) first, then falls back
     to a string-only hardened path (locale-safe, injection-safe).
     """
-    import warnings
-    try:
-        import pandas.errors as pd_errors
-    except ImportError:
-        # Mock errors if pandas internals are restricted
-        class MockParserWarning(Warning): pass
-        class MockParserError(Exception): pass
-        pd_errors = type("MockErrors", (object,), {"ParserWarning": MockParserWarning, "ParserError": MockParserError})
-
-    def source_date_header(columns):
-        return source_headers(columns, header_map or {}).get("date")
+    def bank_columns(columns):
+        fields = source_headers(columns, header_map or {})
+        legs = {} if "amount" in fields else {k: fields[k] for k in ("debit", "credit") if k in fields}
+        return fields.get("date"), legs
 
     is_standard_locale = (decimal in (".", None)) and (thousands is None)
-    # Ensure on_bad_lines="skip" for robustness
-    base_kwargs = dict(encoding=encoding, on_bad_lines="skip")
+    base_kwargs = dict(encoding=encoding)
 
     # EU-friendly delimiter detection (Required for strict checks)
     sep = _detect_delimiter(path, encoding=encoding)
@@ -607,29 +585,18 @@ def _read_csv_hardened(
         
         for engine in engines:
             try:
-                with warnings.catch_warnings(record=True) as w:
-                    warnings.simplefilter("always", pd_errors.ParserWarning)
-                    df = read_bank_csv(path, engine=engine, date_header=source_date_header, **base_kwargs)
-                
-                # Strict check: Header validation
+                df, structural_drops = read_bank_records(
+                    path, engine=engine, bank_columns=bank_columns,
+                    number_format=(decimal, thousands), **base_kwargs,
+                )
                 _validate_headers(df, strict=strict_parse, headless=headless)
-
-                bad_lines = [m for m in w if issubclass(m.category, pd_errors.ParserWarning)]
-                
-                # 1. Warn about bad lines (if any)
-                if bad_lines and not headless:
-                    print(f"-> Skipped {len(bad_lines)} malformed row(s) (Native Parse - {engine} engine)")
-                
-                # 2. Print the Engine (Always, unless headless) -> DEDENTED to line up with 'if' above
                 if not headless:
                     print(f"   (Engine: {engine})")
-
-                # 3. Return successfully (Just once!)
-                return df
+                return df, structural_drops
             except (ImportError, RetryDateReadWithC):
                 if engine == "pyarrow":
                     continue
-            except (ValueError, pd_errors.ParserError) as e:
+            except (ValueError, pd.errors.ParserError) as e:
                 # Catch strict check failures or parser errors
                 if strict_parse:
                     raise e
@@ -654,21 +621,16 @@ def _read_csv_hardened(
     last_error = None
     for engine in engines_to_try:
         try:
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always", pd_errors.ParserWarning)
-                df = read_bank_csv(path, engine=engine, date_header=source_date_header, **hardened_kwargs)
-                
-                # Strict check: Header validation
-                _validate_headers(df, strict=strict_parse, headless=headless)
-
-                bad_lines = [m for m in w if issubclass(m.category, pd_errors.ParserWarning)]
-                if bad_lines and not headless:
-                    print(f"-> Skipped {len(bad_lines)} malformed row(s) (Hardened Parse - {engine} engine)")
-                return df
+            df, structural_drops = read_bank_records(
+                path, engine=engine, bank_columns=bank_columns,
+                number_format=(decimal, thousands), **hardened_kwargs,
+            )
+            _validate_headers(df, strict=strict_parse, headless=headless)
+            return df, structural_drops
         except (ImportError, RetryDateReadWithC):
             if engine == "pyarrow":
                 continue
-        except (ValueError, pd_errors.ParserError) as e:
+        except (ValueError, pd.errors.ParserError) as e:
             # Catch strict check failures or parser errors
             last_error = e
             if strict_parse:
@@ -714,7 +676,7 @@ def main(args_list=None):
 
     # Internationalization and Strictness (RC1 Requirements)
     ap.add_argument("--strict-parse", action="store_true", help="Fail fast on mixed delimiters, bad headers, or excessive drops.")
-    ap.add_argument("--fail-threshold", type=float, default=0.01, help="Max allowed fraction of dropped rows after normalization (0 in strict).")
+    ap.add_argument("--fail-threshold", type=float, default=0.01, help="Max allowed fraction of input rows dropped (0 in strict).")
     # Updated default and help text to include 'auto'
     ap.add_argument("--encoding", default="utf-8-sig", help="Input file encoding (e.g. 'utf-8', 'latin-1', 'auto'). Default: utf-8-sig.")
     ap.add_argument("--decimal", default=".", help="Decimal separator for numeric fields (e.g., '.').")
@@ -932,7 +894,7 @@ def main(args_list=None):
 
         try:
             # Pass configuration explicitly to _read_csv_hardened
-            df = _read_csv_hardened(
+            df, structural_drops = _read_csv_hardened(
                 args.input,
                 encoding=input_encoding,
                 fastio=args.fastio,
@@ -952,33 +914,16 @@ def main(args_list=None):
         except Exception as e:
             print(f"FATAL: Failed to read CSV '{args.input}': {type(e).__name__}: {e}", file=sys.stderr)
             sys.exit(1)
+        split_amount = df.attrs.pop("bank_leg_amount", None)
         t_read = time.perf_counter()
 
-        if header_map:
-            # apply_header_map returns the modified dataframe and handles normalization
-            df = apply_header_map(df, header_map, headless=args.headless)
+        df = apply_header_map(df, header_map or {}, headless=args.headless)
 
-        # Ensure lowercased headers for downstream logic (redundant if apply_header_map called, but safe)
-        df.columns = [str(c).strip().lower() for c in df.columns]
-
-        # Debit/credit synthesis or amount conversion (if not handled by native parse)
-        
-        # (RC1a Patch): Since apply_header_map normalizes aliases to 'debit' and 'credit', 
-        # we check for these canonical names directly.
-        have_debit = "debit" in df.columns
-        have_credit = "credit" in df.columns
-
-        # Synthesis logic
-        if "amount" not in df.columns and (have_debit or have_credit):
-            # If amount is missing but debit/credit exist, synthesize it.
-            # We must use _to_number here as the data might be strings if read via hardened path.
-            # Use canonical names 'debit'/'credit' and .get() for safety if only one exists.
-            # ✅  Fixed — index-aligned zero Series fallback
-            df["amount"] = amount_from_legs(df, args.decimal, args.thousands)
+        if split_amount is not None:
+            df["amount"] = split_amount
             if not args.headless:
-                # Logging here confirms synthesis occurred; specific column picks logged in apply_header_map
                 print("-> Synthesized 'amount' from debit/credit columns (credit - debit, abs-safe)")
-        
+
         elif "amount" in df.columns and not pd.api.types.is_numeric_dtype(df["amount"]):
             # If amount exists but is not numeric (hardened path), convert it.
             df["amount"] = _to_number(df["amount"], decimal=args.decimal, thousands=args.thousands)
@@ -986,7 +931,7 @@ def main(args_list=None):
 
         # 4) Canonical normalization
         # Pass configuration explicitly to _normalize_canonical
-        rows_read = len(df)
+        rows_read = len(df) + structural_drops
         missing_custom_memo = bool(args.map_path) and "memo" not in df.columns
         df = _normalize_canonical(
             df,
@@ -994,7 +939,8 @@ def main(args_list=None):
             dayfirst=args.dayfirst,
             date_format=args.date_format,
             strict_parse=args.strict_parse,
-            fail_threshold=args.fail_threshold
+            fail_threshold=args.fail_threshold,
+            structural_drops=structural_drops,
         )
         
         # Check if normalization failed fatally or dropped all rows.
@@ -1035,6 +981,7 @@ def main(args_list=None):
         if args.input_stats:
             with args.input_stats.open("x", encoding="utf-8") as stats_file:
                 json.dump({"rows_in": rows_read, "rows_dropped": rows_read - len(df),
+                           "rows_malformed": structural_drops,
                            "input_warnings": input_warnings}, stats_file)
 
         if args.impact_rules:
@@ -1176,6 +1123,8 @@ def main(args_list=None):
                     # different date convention from --input, so it gets its own
                     # format flag; otherwise reconcile infers from the column.
                     ml_date_format=args.reconcile_date_format,
+                    original_flags=df["flags"].array if any(
+                        field.lower() == "flags" for field in reconcile_fields) else None,
                 )
             except FileNotFoundError as e:
                 print(f"FATAL: {e}", file=sys.stderr)

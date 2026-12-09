@@ -5,7 +5,7 @@
 
 FinLang's `--verify` and `--verify-full` flags produce a SHA-256 fingerprint of every transaction's immutable fields — date, amount, counterparty — before and after engine processing, and emit a JSON report plus optional proof CSV showing whether any immutable field was modified, any row was lost, or cross-row contamination occurred. **It is the integrity primitive**: an evidence artefact that can be presented in an audit, regulatory challenge, or model-risk review to show that the categorisation layer did not silently corrupt the underlying data.
 
-Verification rereads the original bank CSV with the importer's header map. The bundled map treats `posted_date` as `date`. A custom `--map` supplies the aliases for both steps. If the input has separate debit and credit columns, verification checks their net amount.
+Verification rereads the original bank CSV with the importer's header map. The bundled map treats `posted_date` as `date`. A custom `--map` supplies the aliases for both steps. For separate debit and credit columns, Verify reads the original text and calculates the net independently of the importer. A blank leg contributes zero. An unreadable entry such as `N/A` fails verification even if the output contains zero or the amount from the other leg.
 
 For example, when `posted_date` is `2026-01-05`, both date-order settings expect 5 January. If the output says 1 May, full verification identifies the row and the changed date.
 

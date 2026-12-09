@@ -27,6 +27,8 @@ amount = abs(credit) - abs(debit)
 - Debit-only → `-abs(debit)`  
 - Credit-only → `+abs(credit)`  
 - Both empty → `0`
+- A nonempty leg that cannot be read, such as `N/A`, counts as an invalid amount for the whole payment. The run reports it in the dropped-row count. A large net amount that the numeric output column cannot write at its original precision also counts as invalid.
+- For a quoted debit of `"1,234.56"`, use `--thousands ,` to read the amount as `-1234.56`.
 
 ---
 

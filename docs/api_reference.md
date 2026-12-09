@@ -104,7 +104,7 @@ rules; `rule_count` is always authoritative. Auth required (as `/process`).
 
 ### `POST /process`
 
-`/process`, `/impact` and `/reconcile` return the input parser's `rows_in`, `rows_dropped` and `input_warnings` in `stats`. `rows_in` counts transactions read. `rows_dropped` counts those rejected for an invalid date or amount. The parser skips blank lines.
+`/process`, `/impact` and `/reconcile` include input counts in `stats`. `rows_in` counts input records, including rejected records. `rows_dropped` counts records rejected for an invalid date, an invalid amount or extra CSV columns. `rows_malformed` counts the records with extra columns. Blank lines are skipped. `input_warnings` lists any mapping warnings.
 
 Categorise a transactions CSV. Multipart form upload.
 
@@ -141,6 +141,7 @@ Categorise a transactions CSV. Multipart form upload.
     "rows_in": 5,
     "rows_out": 5,
     "rows_dropped": 0,
+    "rows_malformed": 0,
     "input_warnings": [],
     "audit_entries": 2,
     "duration_seconds": 0.0612,
@@ -263,6 +264,7 @@ optional self-contained HTML report, and the full audit trail.
   "stats": {
     "rows_in": 15,
     "rows_dropped": 0,
+    "rows_malformed": 0,
     "input_warnings": [],
     "duration_seconds": 0.0921,
     "exit_code": 0,
@@ -290,6 +292,7 @@ optional self-contained HTML report, and the full audit trail.
   "stats": {
     "rows_in": 15,
     "rows_dropped": 0,
+    "rows_malformed": 0,
     "input_warnings": [],
     "duration_seconds": 0.103,
     "exit_code": 3,
@@ -356,7 +359,7 @@ Rule-change impact analysis: run the same input through a **baseline** (`rules`)
   },
   "changes_csv": "row_number,counterparty,amount,date,memo,old_category,new_category,old_flags,new_flags,old_status,new_status,old_rule,new_rule,change_class,old_memo,new_memo,old_exclude,new_exclude\n1,SHELL,-15,2026-01-05,,Energy,Utilities,,,,,Energy: Shell,Utilities: Shell,behavioural,,,False,False\n",
   "report_html": null,
-  "stats": {"rows_in": 6, "rows_dropped": 0, "input_warnings": [], "duration_seconds": 0.04, "exit_code": 3, "behavioural_changes_found": true},
+  "stats": {"rows_in": 6, "rows_dropped": 0, "rows_malformed": 0, "input_warnings": [], "duration_seconds": 0.04, "exit_code": 3, "behavioural_changes_found": true},
   "stderr": ""
 }
 ```

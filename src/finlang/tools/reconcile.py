@@ -33,7 +33,7 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import NamedTuple, List, Optional, Dict, Any, Tuple
+from typing import NamedTuple, List, Optional, Dict, Any, Tuple, Sequence
 
 
 # ---------------------------------------------------------------------------
@@ -792,14 +792,20 @@ def index_audit_entries(audit_entries: list) -> Tuple[AuditIndex, bool]:
     return index, capped
 
 
-def _disputed_flags(local: str, external: str, audited: Optional[str]) -> List[str]:
-    """Compare tokens for attribution only. The mismatch itself uses the CSV strings."""
+def _unescape_flags(value: str, original: Optional[str]) -> str:
+    """Reverse a spreadsheet quote only when the original flag text confirms it."""
     from finlang.tools.verify import _strip_injection_quote
 
-    # The writer may prefix the first flag with an apostrophe. Only undo it
-    # when the raw audit confirms its spelling, since a literal quote is legal.
-    if audited is not None and _strip_injection_quote(local) == audited:
-        local = audited
+    if isinstance(original, str) and _strip_injection_quote(value).strip() == original.strip():
+        return original.strip()
+    return value
+
+
+def _disputed_flags(local: str, external: str, audited: Optional[str]) -> List[str]:
+    """Compare individual flags when attributing a disagreement."""
+    from finlang.tools.verify import _strip_injection_quote
+
+    local = _unescape_flags(local, audited)
     others = external.split()
     present = set(others)
     if others:
@@ -858,6 +864,7 @@ def _compare_rows(
     audit_index: AuditIndex,
     row_indices: Optional[List[int]] = None,
     audit_capped: bool = False,
+    original_flags: Optional[Sequence[str]] = None,
 ) -> List[dict]:
     """Compare aligned rows field-by-field on the reconcile fields.
 
@@ -884,8 +891,15 @@ def _compare_rows(
         for field in reconcile_fields:
             fl_val = _resolve_field(fl_row, field) or ""
             ml_val = _resolve_field(ml_row, field) or ""
-            if fl_val != ml_val:
-                differing_fields.append(field)
+            if fl_val == ml_val:
+                continue
+            if field.lower() == "flags" and fl_val.startswith("'"):
+                writer = audit_index.get(i)
+                original = original_flags[i] if original_flags is not None else (
+                    writer.flag_value if writer else None)
+                if _unescape_flags(fl_val, original) == ml_val:
+                    continue
+            differing_fields.append(field)
 
         if not differing_fields:
             continue
@@ -927,6 +941,8 @@ def run_reconciliation(
     identity_fields: Optional[List[str]] = None,
     key_fields: Optional[List[str]] = None,
     ml_date_format: Optional[str] = None,
+    *,
+    original_flags: Optional[Sequence[str]] = None,
 ) -> ReconcileResult:
     """Run reconciliation: compare FinLang output against ML output.
 
@@ -936,6 +952,8 @@ def run_reconciliation(
         reconcile_fields: Field names to compare. Defaults to ["category"].
         output_dir: If set, write reconcile_report.json and (if any
             mismatches) reconcile_mismatches.csv into this directory.
+        original_flags: FinLang flag values in output row order before CSV escaping.
+            The CLI supplies these to distinguish inserted and literal apostrophes.
         audit_path: Path to FinLang's audit.json. Used to populate rule
             name + reason on mismatches. Optional; absence means mismatches
             ship without audit linkage.
@@ -984,6 +1002,8 @@ def run_reconciliation(
 
     finlang_rows = _read_csv_rows(finlang_output)
     ml_rows = _read_csv_rows(ml_output)
+    if original_flags is not None and len(original_flags) != len(finlang_rows):
+        raise ValueError("Original flags must correspond to each FinLang output row.")
 
     if not key_fields:
         _align_positional(finlang_rows, ml_rows)
@@ -1080,12 +1100,12 @@ def run_reconciliation(
             ml_dayfirst=ml_dayfirst, ml_date_format=ml_date_format)
         mismatches = _compare_rows(
             fl_matched, ml_matched, fields, audit_index, row_indices=fl_indices,
-            audit_capped=audit_capped)
+            audit_capped=audit_capped, original_flags=original_flags)
         rows_compared = len(fl_matched)
         alignment_mode = "key:" + ",".join(key_fields)
     else:
         mismatches = _compare_rows(finlang_rows, ml_rows, fields, audit_index,
-                                   audit_capped=audit_capped)
+                                   audit_capped=audit_capped, original_flags=original_flags)
         rows_compared = len(finlang_rows)
         alignment_mode = "positional"
 

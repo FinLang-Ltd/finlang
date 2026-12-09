@@ -440,8 +440,12 @@ function fail(body, head){
   // the banner says why in the engine's own words: its last FATAL line, else
   // the API's short message. The full engine output stays in the tab below.
   banner("failed", head || "Run failed", flReason(body));
-  // dropped rows / missing columns are locale problems - open the block for them
-  if (/Dropped|Missing required columns|delimiter|codec can't decode/i.test(d)) $("locale").open = true;
+  if (/Missing required columns|delimiter|codec can't decode/i.test(d)) $("locale").open = true;
+  if (/Dropped \d+ row\(s\) with invalid date\/amount/i.test(d)){
+    $("banner").insertAdjacentHTML("beforeend", '<div class="note">Check the <a href="#dayfirst">input date order</a> ' +
+      'and <a href="#decimal">number format</a> against your CSV.</div>');
+    $("banner").querySelector('a[href="#decimal"]').addEventListener("click", () => { $("locale").open = true; });
+  }
   if (/codec can't decode/i.test(d))
     $("banner").insertAdjacentHTML("beforeend", '<div class="note">The file isn\'t in the expected text encoding. ' +
       "Set <b>Encoding</b> under <b>Number format, encoding and column mapping</b> (for example cp1252 for older Windows exports) and run again.</div>");

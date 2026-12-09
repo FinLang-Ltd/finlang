@@ -136,6 +136,7 @@ Response:
     "rows_in": 5,
     "rows_out": 5,
     "rows_dropped": 0,
+    "rows_malformed": 0,
     "input_warnings": [],
     "audit_entries": 2,
     "duration_seconds": 0.0612,

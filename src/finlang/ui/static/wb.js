@@ -28,7 +28,13 @@ function flCsvRows(text){
 function flInputNotice(stats){
   const messages = [...(stats.input_warnings || [])];
   const n = stats.rows_dropped;
-  if (n > 0) messages.unshift(`${n} ${n === 1 ? "row" : "rows"} dropped (invalid date or amount).`);
+  if (n > 0) {
+    const malformed = stats.rows_malformed || 0;
+    const reasons = [];
+    if (malformed) reasons.push(`${malformed} with too many CSV columns`);
+    if (n > malformed) reasons.push(malformed ? `${n - malformed} with an invalid date or amount` : "invalid date or amount");
+    messages.unshift(`${n} ${n === 1 ? "row" : "rows"} dropped (${reasons.join(", ")}).`);
+  }
   return messages.join(" ");
 }
 

@@ -139,6 +139,7 @@ class HealthResponse(BaseModel):
 class InputStats(BaseModel):
     rows_in: int
     rows_dropped: int
+    rows_malformed: int = 0
     input_warnings: List[str]
 
 
@@ -476,12 +477,8 @@ async def validate_rules(
             count = int(m.group(1))
             names = [n.strip() for n in m.group(2).split(",") if not n.strip().startswith("...")]
 
-        # The read-back structure, from the engine's own tokenisers — the same
-        # parse_condition/parse_action the evaluator runs, so what the UI shows
-        # in English is what will actually fire. The CLI subprocess above stays
-        # the authority on validity (P4); if this in-process pass disagrees
-        # (it cannot, same code — but belt and braces), degrade to no
-        # structure rather than contradict the verdict.
+        # Return the parsed conditions and actions for the Workbench description.
+        # The CLI owns the validation verdict if this second parse fails.
         structured: List[StructuredRule] = []
         try:
             from finlang.cli.run_finlang import parse_fin_rules

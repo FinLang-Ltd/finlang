@@ -30,6 +30,10 @@ import pandas as pd
 
 
 # Match the date prefix only, preserving an optional time and offset.
+_WEEKDAY_PREFIX = re.compile(
+    r"^(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|"
+    r"sat(?:urday)?|sun(?:day)?)(?:\s*,\s*|\s+)", re.IGNORECASE,
+)
 _SEPARATOR = r"(?:\s*[-/.,]\s*|\s+)"
 _DATE_END = r"(?=$|[Tt\s]|,\s*\d)"
 _LOCAL_DATE = re.compile(
@@ -50,6 +54,7 @@ def _input_text(value, dayfirst: bool, date_format: str | None) -> str | None:
     text = str(value).strip()
     if date_format and date_format != "mixed":
         return text
+    text = _WEEKDAY_PREFIX.sub("", text, count=1)
     if _YEAR_FIRST.match(text):
         return text
     local = _LOCAL_DATE.match(text) or _COMPACT_LOCAL.match(text)

@@ -16,6 +16,8 @@ All definitions verified against the v0.9.2 codebase (November 2026): every flag
 | `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | `05/01/2026` means 1 May by default or 5 January with this switch. ISO dates keep their calendar date in either mode. |
 | `--date-format` | e.g., `"%d/%m/%Y"` | Explicit parser for custom formats | Overrides ambiguity. Prefer ISO when possible. |
 
+Six-digit dates use `MMDDYY` by default and `DDMMYY` with `--dayfirst`. An English weekday such as `Mon` or `Monday,` can precede the date in either mode. With an explicit format, include the weekday directive if the input contains one, for example `%a %d/%m/%Y` for `Mon 05/01/2026`.
+
 **Locale guidance:** One locale per run. See **[i18n Examples](i18n_examples.md)** for regional recipes.
 
 ---

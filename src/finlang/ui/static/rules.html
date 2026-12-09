@@ -19,7 +19,7 @@
   <div class="wrap">
     <div class="head" style="margin-bottom:24px">
       <h1>Rules</h1>
-      <p class="lede">Build a rule step by step on the left; it lands in your rules file on the right. Every check is made by the engine itself, which reads the rules back to you in plain English.</p>
+      <p class="lede">Build a rule on the left or edit the rules file on the right. Check syntax to see how the engine parsed your conditions and actions.</p>
     </div>
     <div class="two">
       <section aria-label="Build a rule">
@@ -289,9 +289,9 @@ async function check(){
    the structure comes from the engine's own parse_condition/parse_action via
    /rules/validate, so this never interprets syntax, only phrases it. ------- */
 function englishMatch(p){
-  const field = `<i>${escT(p.field)}</i>`;
+  const field = `<i>${escT(p.field)}</i>` + (p.field === "amount" && p.op === "~" ? " as text" : "");
   const q = s => `<b style="color:var(--amber);white-space:pre-wrap">${escT(s)}</b>`;
-  const literal = s => q(JSON.stringify(s));
+  const literal = s => q('"' + s + '"');
   if (p.op === "in" && Array.isArray(p.value))
     return `${field} is between ${q(p.value[0])} and ${q(p.value[1])}`;
   const v = String(p.value);
@@ -316,12 +316,16 @@ function englishSet(p){
 function readback(rules){
   const host = $("rb");
   if (!rules.length){ $("readback").style.display = "none"; return; }
-  host.innerHTML = rules.map(r =>
-    `<div style="margin:10px 0;font-size:14.5px;line-height:1.65">` +
+  host.innerHTML = rules.map(r => {
+    const trimmed = ["counterparty", "memo", "category"].filter(field =>
+      r.match.some(p => p.field === field && typeof p.value === "string" && /^\s|\s$/.test(p.value)));
+    return `<div style="margin:10px 0;font-size:14.5px;line-height:1.65">` +
     `<span style="font-family:var(--mono);font-weight:600;color:var(--purple)">${escT(r.name)}</span><br>` +
     `When ${r.match.map(englishMatch).join(" <b>and</b> ")},<br>` +
     `then ${r.set.map(englishSet).join(", and ")}.` +
-    `</div>`).join("");
+    (trimmed.length ? `<div class="hint">FinLang trims spaces from the ends of incoming ${trimmed.join(", ")} values.</div>` : "") +
+    `</div>`;
+  }).join("");
   $("readback").style.display = "block";
 }
 function escT(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}

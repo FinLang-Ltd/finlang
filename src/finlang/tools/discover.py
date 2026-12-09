@@ -32,7 +32,9 @@ import sys
 import os
 from typing import Tuple, Optional, Any, List
 
-from finlang.utils.csv_dates import RetryDateReadWithC, read_bank_csv
+from finlang.mapping.bank import normalized_headers
+from finlang.utils.csv_dates import RetryDateReadWithC
+from finlang.utils.csv_records import check_dropped_rows, read_bank_records
 from finlang.utils.dates import parse_input_dates
 
 # --------------------------------------------------------------------------------------
@@ -219,23 +221,13 @@ def _read_csv_hardened(
     fastio: bool = False,
     headless: bool = False,
     strict_parse: bool = False, # Explicitly pass strict configuration
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, int]:
     """
     Robust CSV loader that warns and skips malformed rows, with engine fallbacks.
     Reads all data as strings to ensure deterministic parsing.
     """
-    import warnings
-    # Handle potential import variations for pandas errors
-    try:
-        import pandas.errors as pd_errors
-    except ImportError:
-        # Mock errors if pandas internals are restricted or for older versions
-        class MockParserWarning(Warning): pass
-        class MockParserError(Exception): pass
-        pd_errors = type("MockErrors", (object,), {"ParserWarning": MockParserWarning, "ParserError": MockParserError})
-
     # Nullable text keeps blank categories missing after Arrow conversion on pandas 2.
-    read_kwargs = dict(encoding=encoding, on_bad_lines="skip", dtype="string")
+    read_kwargs = dict(encoding=encoding, dtype="string")
     
     # EU-friendly delimiter detection
     sep = _detect_delimiter(path, encoding=encoding)
@@ -258,27 +250,15 @@ def _read_csv_hardened(
     last_error = None
     for engine in engines_to_try:
         try:
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always", pd_errors.ParserWarning)
-                df = read_bank_csv(path, engine=engine, **read_kwargs)
-                
-                # Strict check: Header validation
-                _validate_headers(df, strict=strict_parse, headless=headless)
-
-                bad_lines = [m for m in w if issubclass(m.category, pd_errors.ParserWarning)]
-                if bad_lines and not headless:
-                    print(f"-> Skipped {len(bad_lines)} malformed row(s) ({engine} engine)")
-                
-                # --- NEW BLOCK START ---
-                if not headless:
-                    print(f"   (Engine: {engine})")
-                # --- NEW BLOCK END ---
-
-                return df
+            df, structural_drops = read_bank_records(path, engine=engine, **read_kwargs)
+            _validate_headers(df, strict=strict_parse, headless=headless)
+            if not headless:
+                print(f"   (Engine: {engine})")
+            return df, structural_drops
         except (ImportError, RetryDateReadWithC):
             if engine == "pyarrow":
                 continue
-        except (pd_errors.ParserError, ValueError) as e:
+        except (pd.errors.ParserError, ValueError) as e:
             # Catch ParserError (e.g. C engine failure) and ValueError (e.g. strict checks)
             last_error = e
             if strict_parse:
@@ -576,7 +556,7 @@ def main(args_list=None):
             input_encoding = _auto_pick_encoding(args.input, headless=args.headless)
 
         # Pass configuration explicitly to _read_csv_hardened
-        df = _read_csv_hardened(
+        df, structural_drops = _read_csv_hardened(
             args.input,
             encoding=input_encoding,
             fastio=args.fastio,
@@ -585,7 +565,7 @@ def main(args_list=None):
         )
 
         # Standardize column names (lowercase, strip whitespace).
-        df.columns = [str(c).strip().lower() for c in df.columns]
+        df.columns = normalized_headers(df.columns)
 
         # 2. Ensure canonical columns exist.
         required_cols = ["counterparty", "category", "amount", "date"]
@@ -602,24 +582,10 @@ def main(args_list=None):
         df["date"] = parse_input_dates(df["date"], dayfirst=args.dayfirst, date_format=args.date_format)
 
         # Drop rows where normalization failed and apply drop-rate guard (RC1 Requirement)
-        total_rows = len(df)
         valid_mask = df["amount"].notna() & df["date"].notna()
-        dropped_count = total_rows - valid_mask.sum()
-        
-        if dropped_count and not args.headless:
-             log(f"-> Dropped {dropped_count} rows with invalid amount/date.")
-
-        # Apply drop rate guard logic
-        # Threshold is 0 if strict_parse is True, otherwise use the specified fail_threshold
-        thresh = 0.0 if args.strict_parse else args.fail_threshold
-        
-        if total_rows > 0 and (dropped_count / total_rows) > thresh:
-            msg = f"FATAL: Dropped {dropped_count}/{total_rows} rows during normalization (> {thresh:.2%})."
-            if args.strict_parse:
-                # In strict mode, any drop is a failure (thresh=0.0)
-                msg = f"Strict parse: {msg}"
-            print(msg, file=sys.stderr)
-            sys.exit(2)
+        check_dropped_rows(total=len(df) + structural_drops, invalid=int((~valid_mask).sum()),
+                           malformed=structural_drops, strict=args.strict_parse,
+                           threshold=args.fail_threshold, headless=args.headless)
 
         df = df[valid_mask].copy()
 

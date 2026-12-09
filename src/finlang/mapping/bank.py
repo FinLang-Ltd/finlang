@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal, localcontext
 from importlib import resources
 from pathlib import Path
 from typing import Any, Optional
@@ -150,15 +151,33 @@ def _header_renames(names, mapping: dict) -> dict[str, str]:
     return rename_dict
 
 
+def normalized_headers(columns) -> list[str]:
+    """Give repeated normalized names the first unused positional suffix."""
+    names = [str(column).strip().lower() for column in columns]
+    reserved = set(names)
+    next_suffix = {}
+    for index, name in enumerate(names):
+        if name in next_suffix:
+            suffix = next_suffix[name]
+            while f"{name}.{suffix}" in reserved:
+                suffix += 1
+            names[index] = f"{name}.{suffix}"
+            reserved.add(names[index])
+            next_suffix[name] = suffix + 1
+        else:
+            next_suffix[name] = 1
+    return names
+
+
 def source_headers(columns, mapping: dict) -> dict[str, str]:
     """Return the original CSV header selected for each canonical field."""
-    names = [str(c).strip().lower() for c in columns]
+    names = normalized_headers(columns)
     renames = _header_renames(names, mapping)
     return {renames.get(name, name): source for name, source in zip(names, columns)}
 
 
 def apply_header_map(df: pd.DataFrame, mapping: dict, *, headless: bool) -> pd.DataFrame:
-    df.columns = [str(c).strip().lower() for c in df.columns]
+    df.columns = normalized_headers(df.columns)
     renames = _header_renames(df.columns, mapping)
     if not headless and renames:
         matches = sorted((canon, alias) for alias, canon in renames.items())
@@ -178,6 +197,10 @@ def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.
         return pd.to_numeric(series, errors="coerce")
 
     s = series.astype(str).str.strip()
+    if decimal in (".", None) and not thousands:
+        plain = pd.to_numeric(s, errors="coerce")
+        if (plain.notna() | s.eq("")).all():
+            return plain
 
     # --- Sign normalization (always) ---
     # Unicode minus (U+2212) -> '-'
@@ -252,7 +275,58 @@ def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.
 
 def amount_from_legs(frame: pd.DataFrame, decimal: str, thousands: str | None) -> pd.Series:
     """Net the two mapped bank legs using the input file's number format."""
-    zero = pd.Series(0, index=frame.index)
-    debit = _to_number(frame.get("debit", zero), decimal, thousands).fillna(0).abs()
-    credit = _to_number(frame.get("credit", zero), decimal, thousands).fillna(0).abs()
-    return credit - debit
+    def original_magnitude(name, index):
+        if name not in frame:
+            return Decimal(0)
+        # These legs have already passed numeric validation. Recover their
+        # original digits before taking the magnitude or subtracting.
+        text = str(frame.at[index, name]).strip().replace("\u2212", "-")
+        text = re.sub(r"(?i)(?:CR|CRED|CREDIT|DR|DEB|DEBIT)\.?\s*$", "", text)
+        if thousands:
+            text = text.replace(thousands, "")
+        text = _CURRENCY_NBSP_RE.sub("", text).replace(decimal or ".", ".")
+        return Decimal(text.strip("()+- ") or "0").copy_abs()
+
+    def magnitude(name):
+        if name not in frame:
+            return pd.Series(0, index=frame.index)
+        text = frame[name].astype("string").fillna("").str.strip()
+        values = _to_number(text, decimal, thousands).abs()
+        if pd.api.types.is_float_dtype(values):
+            # A long fractional bank amount can fall just below a half-cent.
+            # pandas.to_numeric can move it across that boundary. Re-read only
+            # long values; large legs are subtracted exactly below.
+            precise = text.str.len().gt(15) & values.lt(2**45)
+            for i in frame.index[precise]:
+                values.at[i] = float(original_magnitude(name, i))
+        return values.mask(text.eq(""), 0).replace(float("inf"), float("nan"))
+
+    credit, debit = magnitude("credit"), magnitude("debit")
+    net = credit - debit
+    # At 2**45 a binary64 step is 0.0078125, more than half a cent.
+    # Rounding either leg before subtraction can change the net by a cent.
+    # A negative magnitude also signals abs() overflowing at the signed minimum.
+    large = ((credit >= 2**45) | (debit >= 2**45) | (credit < 0) | (debit < 0)) & net.notna()
+    if not large.any():
+        return net
+
+    amounts = net.astype("string").str.replace(r"\.0+$", "", regex=True)
+    exact_values = {}
+    for i in frame.index[large]:
+        cr, dr = original_magnitude("credit", i), original_magnitude("debit", i)
+        with localcontext() as context:
+            context.prec = max(28, cr.adjusted() + 4, dr.adjusted() + 4)
+            exact = cr - dr
+        exact_values[i] = exact
+        amounts.at[i] = str(int(exact)) if exact == exact.to_integral_value() else str(exact)
+
+    converted = pd.to_numeric(amounts, errors="coerce")
+    if pd.api.types.is_float_dtype(converted):
+        # Keep the already-parsed small nets when the large results need floats.
+        converted.loc[~large] = net.loc[~large]
+    for i, exact in exact_values.items():
+        # A mixed numeric column can require a float even when this row is an
+        # integer. Reject this payment if the CSV would publish a different sum.
+        if pd.isna(converted.at[i]) or Decimal(str(converted.at[i])) != exact:
+            converted.at[i] = pd.NA
+    return converted
