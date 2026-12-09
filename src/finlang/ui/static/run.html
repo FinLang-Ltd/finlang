@@ -845,7 +845,7 @@ function chartTab(p, rec){
     if (unmatched) parts.push({label: "no match", value: unmatched, color: "#f5b544"});
     const all = parts.reduce((t, x) => t + (+x.value || 0), 0) || 1;
     h += flDonut(parts, {title: pairedHow(s) + " with the other system", size: 150,
-                         centre: `${Math.round(s.matches / all * 100)}%`});
+                         centre: flPercent(s.matches, all)});
   }
   return h || '<span style="color:var(--muted)">No category column in the output.</span>';
 }

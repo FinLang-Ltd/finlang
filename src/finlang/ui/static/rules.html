@@ -338,12 +338,14 @@ function readback(rules){
   const host = $("rb");
   if (!rules.length){ $("readback").style.display = "none"; return; }
   host.innerHTML = rules.map(r => {
+    const hasAmountPattern = r.match.some(p => p.field === "amount" && p.op === "~");
     const trimmed = ["counterparty", "memo", "category"].filter(field =>
       r.match.some(p => p.field === field && typeof p.value === "string" && /^\s|\s$/.test(p.value)));
     return `<div style="margin:10px 0;font-size:14.5px;line-height:1.65">` +
     `<span style="font-family:var(--mono);font-weight:600;color:var(--purple)">${escT(r.name)}</span><br>` +
     `When ${r.match.map(englishMatch).join(" <b>and</b> ")},<br>` +
     `then ${r.set.map(englishSet).join(", and ")}.` +
+    (hasAmountPattern ? `<div class="hint">After import, the number 12 can appear as <code>12.0</code> in a text match. Use <code>amount == 12</code> to match the numeric value.</div>` : "") +
     (trimmed.length ? `<div class="hint">FinLang trims spaces from the ends of incoming ${trimmed.join(", ")} values.</div>` : "") +
     `</div>`;
   }).join("");

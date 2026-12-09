@@ -13,6 +13,13 @@
 const FL_CYCLE = ["#3ad6a5", "#ff7a85", "#f5b544", "#3b9eff", "#a78bfa",
                   "#26cbe0", "#9fb0cf", "#64769c"];
 
+function flPercent(count, total) {
+  const percent = count / total * 100;
+  if (count > 0 && percent < 1) return "<1%";
+  if (count < total && percent > 99) return ">99%";
+  return `${Math.round(percent)}%`;
+}
+
 /* parts: [{label, value, color?}] -> html string (donut + legend, side by side).
  * Zero-total renders an honest "no data" rather than an empty ring. */
 function flDonut(parts, opts = {}) {
@@ -56,7 +63,7 @@ function flDonut(parts, opts = {}) {
     `<span style="width:10px;height:10px;border-radius:2px;background:${p.color};flex:0 0 auto"></span>` +
     `<span style="color:#0d1b3c">${esc(p.label)}</span>` +
     `<span style="color:#5a6a86;font-family:ui-monospace,Consolas,monospace">` +
-    `${p.value} · ${Math.round(p.value / total * 100)}%</span></div>`).join("");
+    `${p.value} · ${esc(flPercent(p.value, total))}</span></div>`).join("");
 
   return `<div class="flchart" style="display:flex;align-items:center;gap:22px;flex-wrap:wrap;margin:10px 0">` +
          `${svg}<div>${opts.title ? `<div style="font-weight:650;font-size:15px;` +
