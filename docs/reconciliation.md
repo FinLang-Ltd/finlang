@@ -73,7 +73,7 @@ For the Workbench and the CLI's default category comparison, the other system's 
 
 The Workbench's starting selection is `date,amount,counterparty` for both checking and key matching; you can change it. On the CLI, explicitly supply the fields to the chosen alignment flag. These identify or check the transaction pair; the category is compared afterwards. The CLI can also compare other outcome fields using `--reconcile-fields`, which defaults to `category` and requires each comparison field in both outputs.
 
-**Column order never matters.** Headers are found by name. Row order matters for the first two options; only key matching searches across row positions. Matching normalises amounts numerically, dates as dates and other fields as text ignoring case and surrounding whitespace; see the [CLI usage](#-cli-usage) section for date conventions and the full normalisation contract.
+**Column order never matters.** Headers are found by name. Row order matters for the first two options; only key matching searches across row positions. Matching normalises amounts numerically, dates as dates and other fields as text ignoring case and surrounding whitespace. The compared fields themselves, such as `category`, must match exactly, and case counts. See the [CLI usage](#-cli-usage) section for date conventions and the full normalisation contract.
 
 ### Duplicate transactions in key mode
 
@@ -86,7 +86,7 @@ Add a column that distinguishes the transactions and is present with correspondi
 
 If no shared column distinguishes them, key mode cannot pair them uniquely. Options 1 and 2 still require the same rows in the same order; option 2 checks only the chosen values and cannot detect a swap between two transactions whose check values are identical.
 
-**A blank or unreadable key value also stops the comparison** (exit `1`). The error names the file and row: a transaction without a usable key cannot be paired, so FinLang does not guess.
+**A blank or unreadable key value also stops the comparison** (exit `1`). The error says which file (FinLang's output or the other system's) and which row: a transaction without a usable key cannot be paired, so FinLang does not guess.
 
 ---
 
@@ -285,7 +285,7 @@ Whichever path ran, the decision is recorded in `reconcile_report.json` under `m
 >
 > **Mitigation:** set `--reconcile-identity-fields date,amount,counterparty`. The identity guard checks those fields positionally before any comparison and refuses to report (exit 1, with a row-level failure artefact) when row order has drifted. Or switch to `--reconcile-key` — key-based alignment removes the row-order dependency entirely: rows match by content, so a reordering ML pipeline reconciles cleanly.
 
-**Field canonicalisation contract** (applies to both `--reconcile-identity-fields` comparison and `--reconcile-key` key construction): `amount` values compare numerically after the engine's amount normalisation (`-10.00` matches `-10.0`, CR/DR suffixes and parens handled); `date` values compare after ISO-8601 normalisation; all other fields compare case-insensitively with whitespace trimmed, and *(v0.8.1)* tolerate the CSV formula-injection guard — a leading `'` the engine added at write time (before `=` `+` `-` `@` or tab) is stripped symmetrically on both sides before comparison, so an engine-written FinLang row matches the same transaction in a raw ML file. Raw values — exactly as the files contain them — are what land in the artefacts.
+**Field canonicalisation contract** (applies to both `--reconcile-identity-fields` comparison and `--reconcile-key` key construction): `amount` values compare numerically after the engine's amount normalisation (`-10.00` matches `-10.0`, CR/DR suffixes and parens handled); `date` values compare after ISO-8601 normalisation; all other fields compare case-insensitively with whitespace trimmed, and *(v0.8.1)* tolerate the CSV formula-injection guard — a leading `'` the engine added at write time (before `=` `+` `-` `@` or tab) is removed from FinLang's values before comparison (the other system's values are used as given), so an engine-written FinLang row matches the same transaction in a raw ML file. Raw values — exactly as the files contain them — are what land in the artefacts.
 
 **Choosing a key:** the composite key must be unique per row within each output. Duplicate keys stop the entire comparison (exit `1`). See [Duplicate transactions in key mode](#duplicate-transactions-in-key-mode) for the two-Tesco-transactions example and how to choose a distinguishing column shared by both outputs.
 
