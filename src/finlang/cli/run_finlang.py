@@ -37,7 +37,13 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 # from dataclasses import dataclass
-from importlib import resources
+from finlang.utils.resources import BundledText, read_bundled_text
+
+from finlang.mapping.bank import _to_number, apply_header_map, default_map_resource, load_header_map, source_headers
+from finlang.utils.csv_dates import RetryDateReadWithC
+from finlang.utils.csv_records import check_dropped_rows, read_bank_records
+from finlang.utils.dates import parse_input_dates
+from finlang.utils.safe_text import encode_safe_text, has_legacy_ambiguity, safe_text_enabled
 
 # --------------------------------------------------------------------------------------
 # Data Input/Hygiene Utilities (Synchronized with discover.py)
@@ -154,7 +160,7 @@ except NameError:
     _LOCAL_RULEPACKS = _PKG_ROOT / "rulepacks"
 
 
-def _read_pack_text(pack_name: str) -> Optional[str]:
+def _read_pack_resource(pack_name: str) -> Optional[BundledText]:
     """Read a packaged rulepack by short name, with a local dev-folder fallback.
 
     Returns None when the pack is unknown or unreadable — a NAMED source
@@ -166,147 +172,148 @@ def _read_pack_text(pack_name: str) -> Optional[str]:
         print(f"FATAL: Unknown pack '{pack_name}'. Known: {', '.join(sorted(PACK_MAP))}", file=sys.stderr)
         return None
 
-    # Package-first (BOM-safe read)
-    try:
-        return resources.files("finlang.rulepacks").joinpath(fname).read_text(encoding="utf-8-sig")
-    except Exception:
-        # Local fallback (BOM-safe read)
-        p = _LOCAL_RULEPACKS / fname
-        if p.exists():
-            return p.read_text(encoding="utf-8-sig")
+    result = read_bundled_text("finlang.rulepacks", fname, (_LOCAL_RULEPACKS / fname,))
+    if result is None:
         print(f"FATAL: Pack '{pack_name}' ({fname}) could not be read from the package or dev folder.", file=sys.stderr)
-        return None
-
-
-def _load_default_bank_map_text() -> str:
-    """Load default bank.map.json from package, with robust dev-folder fallback."""
-    fname = "bank.map.json"
-    # Try packaged resource first (BOM-safe)
-    try:
-        return resources.files("finlang.mapping").joinpath(fname).read_text(encoding="utf-8-sig")
-    except Exception:
-        pass
-
-    # Fallbacks
-    here = _THIS_DIR
-    candidates = [
-        here / "mapping" / fname,
-        here.parent / "mapping" / fname,
-        here.parent / "finlang" / "mapping" / fname,
-    ]
-    for p in candidates:
-        if p.exists():
-            return p.read_text(encoding="utf-8-sig")
-    return "{}"
+    return result
 
 
 # --------------------------------------------------------------------------------------
 # Rules concatenation & parsing
 # --------------------------------------------------------------------------------------
-def _combine_rules(rules_files: List[str], pack_list: List[str]) -> Optional[Path]:
-    """Combine named rules files + packs into one temp .fin.
+def _combine_rules(rules_files: List[str], packs: list[tuple[str, Optional[BundledText]]]) -> tuple[Optional[Path], list[dict]]:
+    """Parse each named source independently and preserve the text used for impact hashes."""
+    parts = []
+    rules = []
 
-    Returns None on any fatal condition. Every NAMED source must load —
-    warn-and-continue on a missing file produced partial categorisation
-    with exit 0 (4-Jul sweep), which an audit-positioned engine must not do.
-    The sentinel is None, not Path(): Path() is Path('.') — truthy and
-    .exists() — which made the callers' failure guards dead code.
-    """
-    parts: List[str] = []
-
-    # 1) Personal rules first (highest precedence)
-    for rf in (rules_files or []):
-        p = Path(rf)
-        if not p.exists():
-            print(f"FATAL: Rules file not found: {p}", file=sys.stderr)
-            return None
+    def add_source(text, name, begin, end):
         try:
-            # Ensure BOM-safe reading
-            parts.append(f"# --- BEGIN {p.name} ---\n{p.read_text(encoding='utf-8-sig')}\n# --- END ---")
-        except Exception as e:
-            print(f"FATAL: Error reading rules file {p}: {e}", file=sys.stderr)
-            return None
+            parsed = _parse_rule_text(text)
+            if not parsed:
+                raise ValueError("No valid rules found.")
+        except ValueError as exc:
+            print(f"FATAL: Invalid rules in {name}: {exc}", file=sys.stderr)
+            return False
+        rules.extend(parsed)
+        parts.append(f"# --- {begin} ---\n{text}\n# --- {end} ---")
+        return True
 
-    # 2) Packs (lower precedence)
-    for name in pack_list:
-        txt = _read_pack_text(name)
-        if txt is None:
-            return None  # _read_pack_text printed the FATAL
-        if txt:
-            parts.append(f"# --- BEGIN PACK {name} ---\n{txt}\n# --- END PACK ---")
+    for filename in rules_files:
+        path = Path(filename)
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            print(f"FATAL: Rules file not found: {path}", file=sys.stderr)
+            return None, []
+        except (OSError, UnicodeError) as exc:
+            print(f"FATAL: Error reading rules file {path}: {exc}", file=sys.stderr)
+            return None, []
+        if not add_source(text, path, f"BEGIN {path.name}", "END"):
+            return None, []
+
+    for name, resource in packs:
+        if resource is None or not add_source(resource.text, name, f"BEGIN PACK {name}", "END PACK"):
+            return None, []
 
     if not parts:
         print("FATAL: No rules provided or found. Use --rules and/or --include-pack.", file=sys.stderr)
-        return None
-
+        return None, []
     try:
-        # Write combined rules using standard utf-8
-        tmp = tempfile.NamedTemporaryFile("w", delete=False, suffix=".fin", encoding="utf-8")
-        tmp.write("\n\n".join(parts))
-        tmp.flush()
-        tmp.close()
-        return Path(tmp.name)
-    except Exception as e:
-        print(f"FATAL: Could not create temporary rules file: {e}", file=sys.stderr)
-        return None
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fin", encoding="utf-8") as combined:
+            combined.write("\n\n".join(parts))
+        return Path(combined.name), rules
+    except OSError as exc:
+        print(f"FATAL: Could not create temporary rules file: {exc}", file=sys.stderr)
+        return None, []
 
 
-def _strip_inline_comment(line: str) -> str:
-    in_quote: Optional[str] = None
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if ch in ('"', "'"):
-            if in_quote == ch:
-                in_quote = None
-            elif in_quote is None:
-                in_quote = ch
-        elif in_quote is None:
-            if ch == '#':
-                return line[:i].rstrip()
-            if i + 1 < len(line) and line[i:i + 2] == '//':
-                return line[:i].rstrip()
-        i += 1
-    return line
+_RULE_HEADER = re.compile(r"""rule\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s{}"']+))""", re.I)
+_RULE_TOKENS = re.compile(
+    r"""(?P<quoted>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')"""
+    r"""|(?P<bad_quote>["'])|(?P<comment>\#[^\n]*|//[^\n]*)"""
+    r"""|(?P<brace>[{}])|(?P<newline>\n)|(?P<section>(?<![\w])(?:match|set):(?=\s|$))"""
+    r"""|(?P<bullet>(?<!\S)-(?=\s))|(?P<text>[^{}"'#/\s]+|[^\n])""", re.I
+)
 
 
 def parse_fin_rules(path: str) -> List[Dict[str, Any]]:
-    try:
-        # Ensure BOM-safe reading
-        content = Path(path).read_text(encoding="utf-8-sig")
-    except (FileNotFoundError, IsADirectoryError):
-        print(f"FATAL: Rules file issue at '{path}'", file=sys.stderr)
-        return []
-    except Exception as e:
-        print(f"FATAL: Error parsing rules file '{path}': {e}", file=sys.stderr)
-        return []
+    """Read the entire rule file. Delimiters inside strings/comments are literal."""
+    return _parse_rule_text(Path(path).read_text(encoding="utf-8-sig"))
 
-    rules: List[Dict[str, Any]] = []
-    # Regex supports double quotes, single quotes, or unquoted names
-    rule_pattern = re.compile(r"rule\s+(?:\"([^\"]*)\"|'([^']*)'|(\S+))\s*\{(.*?)\}",
-                              re.DOTALL | re.IGNORECASE)
 
-    for match in rule_pattern.finditer(content):
-        # Find the captured name (group 1, 2, or 3)
-        name = next(g for g in match.groups()[:3] if g is not None)
-        block = match.group(4)
-        rule: Dict[str, Any] = {"name": name, "match": [], "set": []}
-        section: Optional[str] = None
-        for raw in block.splitlines():
-            line = _strip_inline_comment(raw).strip()
-            if not line:
-                continue
-            low = line.lower()
-            if low.startswith("match:"):
-                section = "match"; continue
-            if low.startswith("set:"):
-                section = "set"; continue
-            if section:
-                if line.startswith("-"):
-                    line = line[1:].strip()
-                rule[section].append(line)
-        rules.append(rule)
+def _parse_rule_text(content: str) -> List[Dict[str, Any]]:
+    from finlang.engine.finlang_engine import parse_action, parse_condition
+
+    rules = []
+    rule = None
+    section = None
+    pending = []
+    line = 1
+
+    def fail(message):
+        raise ValueError(f"Rule file line {line}: {message}")
+
+    def flush():
+        text = "".join(pending).strip()
+        pending.clear()
+        if not text:
+            return
+        if not section:
+            fail(f"unexpected text {text!r}")
+        try:
+            (parse_condition if section == "match" else parse_action)(text)
+        except (KeyError, TypeError, ValueError) as exc:
+            fail(str(exc))
+        rule[section].append(text)
+
+    for token in _RULE_TOKENS.finditer(content):
+        kind, value = token.lastgroup, token.group()
+        if kind == "comment":
+            continue
+        if kind == "bad_quote":
+            fail("unterminated quoted text")
+        if kind == "brace" and value == "{":
+            header = "".join(pending).strip()
+            match = _RULE_HEADER.fullmatch(header)
+            if rule is not None or match is None:
+                fail(f"invalid rule header {header!r}")
+            name = next(group for group in match.groups() if group is not None)
+            if header.endswith(('"', "'")):
+                name = name.replace("\\" + header[-1], header[-1]).replace("\\\\", "\\")
+            rule = {"name": name, "match": [], "set": []}
+            pending.clear()
+        elif kind == "brace":
+            if rule is None:
+                fail("unexpected closing brace")
+            flush()
+            if not rule["match"] or not rule["set"]:
+                fail(f"rule {rule['name']!r} needs a match and an action")
+            rules.append(rule)
+            rule = section = None
+        elif kind == "section":
+            flush()
+            new_section = value[:-1].lower()
+            if rule is None or (new_section == "match" and section) or (new_section == "set" and section != "match"):
+                fail(f"unexpected {value}")
+            section = new_section
+        elif kind == "bullet" and rule is not None:
+            flush()
+            if not section:
+                fail("missing match: or set:")
+        elif kind == "newline":
+            if rule is not None:
+                flush()
+            else:
+                pending.append(" ")
+            line += 1
+        else:
+            pending.append(value)
+
+    if rule is not None:
+        fail(f"unterminated rule {rule['name']!r}")
+    flush()
     return rules
+
 
 # --------------------------------------------------------------------------------------
 # Data hardening (optimized)
@@ -315,9 +322,6 @@ def parse_fin_rules(path: str) -> List[Dict[str, Any]]:
 # Compact regex covering C0, DEL, C1, and common problem format chars (ZW*, LS, PS, BOM)
 _CONTROL_CHARS_RE = re.compile("[\x00-\x1F\x7F-\x9F\u200B-\u200D\u2028\u2029\uFEFF]")
 
-# Currency/NBSP removal
-_CURRENCY_NBSP_RE = re.compile("[£€$¥₹\u00A0\u202F]")
-
 
 def _strip_controls_series(series: pd.Series) -> pd.Series:
     s = series.fillna("").astype(str)     # ✅ fill first, then cast
@@ -325,191 +329,6 @@ def _strip_controls_series(series: pd.Series) -> pd.Series:
     if not maybe.any():
         return s
     return s.str.replace(_CONTROL_CHARS_RE, "", regex=True)
-
-def _to_number(series: pd.Series, decimal: str, thousands: Optional[str]) -> pd.Series:
-    """Optimized number conversion with locale hardening (Synchronized)."""
-    # Already numeric -> done
-    if pd.api.types.is_numeric_dtype(series.dtype):
-        return pd.to_numeric(series, errors="coerce")
-
-    s = series.astype(str).str.strip()
-
-    # --- Sign normalization (always) ---
-    # Unicode minus (U+2212) -> '-'
-    s = s.str.replace('\u2212', '-', regex=False)
-
-    # Trailing minus: '123,45-' -> '-123,45'
-    trail_mask = s.str.endswith('-', na=False)
-    if trail_mask.any():
-        s = s.copy()
-        s.loc[trail_mask] = '-' + s.loc[trail_mask].str[:-1]
-
-    # Capture CR/DR indicators (case-insensitive) before stripping
-    # Ensure non-capturing groups (?:...) for compatibility/performance
-    s_upper = s.str.upper()
-    # No \b before token — handles no-space variants like 200DR (v0.7.6 fix)
-    cr_mask = s_upper.str.contains(r'(?:CR|CRED|CREDIT)\.?\s*$', regex=True, na=False)
-    dr_mask = s_upper.str.contains(r'(?:DR|DEB|DEBIT)\.?\s*$', regex=True, na=False)
-
-    # Strip CR/DR tokens (case-insensitive)
-    # Ensure non-capturing groups (?:...)
-    s = s.str.replace(r'(?i)\s*(?:CR|CRED|CREDIT)\.?\s*$', '', regex=True)
-    s = s.str.replace(r'(?i)\s*(?:DR|DEB|DEBIT)\.?\s*$', '', regex=True)
-
-    # --- Fast path: default locale and already clean numeric strings ---
-    if (decimal == "." or decimal is None) and not thousands:
-        # Updated regex to include optional scientific notation: ^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$
-        maybe_clean = s.str.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", na=False)
-        if maybe_clean.all():
-            vals = pd.to_numeric(s, errors="coerce")
-            # Apply CR/DR semantics: DR => negative, CR => positive
-            if dr_mask.any():
-                vals = vals.copy()
-                vals.loc[dr_mask] = vals.loc[dr_mask].abs() * -1
-            if cr_mask.any():
-                vals = vals.copy()
-                vals.loc[cr_mask] = vals.loc[cr_mask].abs()
-            return vals
-
-    # --- Full canonicalization tail (baseline parity) ---
-    # Accounting negatives: (123.45) -> -123.45
-    mask_accounting = s.str.startswith("(", na=False) & s.str.endswith(")", na=False)
-    if mask_accounting.any():
-        # Copy only if we didn't already copy for trailing minus
-        # Check if s is potentially a view of the original series
-        if not trail_mask.any(): # Simplified check based on previous operations
-            s = s.copy()
-        s.loc[mask_accounting] = "-" + s.loc[mask_accounting].str.slice(1, -1).str.strip()
-
-    # Thousands removal
-    if thousands:
-        s = s.str.replace(thousands, "", regex=False)
-
-    # Remove currency symbols and NBSPs (Optimized Regex)
-    s = s.str.replace(_CURRENCY_NBSP_RE, "", regex=True)
-
-    # Decimal swap (Handles localized scientific notation conversion)
-    if decimal and decimal != ".":
-        s = s.str.replace(decimal, ".", regex=False)
-
-    # pd.to_numeric handles standard scientific notation (e.g. 1.23E+5)
-    vals = pd.to_numeric(s, errors="coerce")
-
-    # Apply CR/DR semantics: DR => negative, CR => positive
-    if dr_mask.any():
-        vals = vals.copy()  # Ensure copy before modification
-        vals.loc[dr_mask] = vals.loc[dr_mask].abs() * -1
-    if cr_mask.any():
-        vals = vals.copy()  # Ensure copy before modification
-        vals.loc[cr_mask] = vals.loc[cr_mask].abs()
-    return vals
-
-
-def load_header_map(path: str) -> dict:
-    # Ensure BOM-safe reading
-    with open(path, "r", encoding="utf-8-sig") as f:
-        raw = json.load(f)
-
-    mapping: dict[str, Any] = {}
-    # (RC1a Patch): Normalize the entire map structure (keys and values) to lowercase and strip whitespace.
-    for canon, aliases in raw.items():
-        canon_l = str(canon).strip().lower()
-        if isinstance(aliases, dict):
-            norm: dict[str, Any] = {}
-            for k, v in aliases.items():
-                k_l = str(k).strip().lower()
-                if isinstance(v, list):
-                    # Ensure list items (aliases) are normalized
-                    norm[k_l] = [str(a).strip().lower() for a in v if str(a).strip()]
-                else:
-                    # Ensure values (explicit names for debit/credit) are also normalized
-                    norm[k_l] = str(v).strip().lower()
-            mapping[canon_l] = norm
-        elif isinstance(aliases, str):
-            mapping[canon_l] = [aliases.strip().lower()]
-        elif isinstance(aliases, list):
-            mapping[canon_l] = [str(a).strip().lower() for a in aliases if str(a).strip()]
-    return mapping
-
-
-def apply_header_map(df: pd.DataFrame, mapping: dict, *, headless: bool) -> pd.DataFrame:
-    """
-    Normalize DataFrame headers using the mapping file.
-    Handles standard aliases and specialized debit/credit normalization for synthesis.
-    (RC1a Watertightness Patch: Enhanced debit/credit alias support)
-    """
-    df.columns = [str(c).strip().lower() for c in df.columns]
-    used: dict[str, str] = {}
-    rename_dict: dict[str, str] = {}
-    current_columns = set(df.columns)
-
-    # Helper to manage renaming and tracking usage
-    def map_alias(canon, alias):
-        if alias in current_columns:
-            rename_dict[alias] = canon
-            used[canon] = alias
-            current_columns.remove(alias)
-            current_columns.add(canon)
-            return True
-        return False
-
-    # Phase 1: Standard aliases (including 'amount' aliases)
-    for canon, spec in mapping.items():
-        # Check if the canonical name already exists
-        if canon in current_columns:
-            continue
-            
-        cand_list: List[str] = []
-        if isinstance(spec, str):
-            cand_list = [spec]
-        elif isinstance(spec, list):
-            cand_list = spec
-        elif isinstance(spec, dict) and canon == "amount":
-            # Handle 'amount' aliases specifically
-            aliases = spec.get("aliases", [])
-            if isinstance(aliases, str): aliases = [aliases]
-            if isinstance(aliases, list): cand_list = aliases
-
-        for alias in cand_list:
-            if map_alias(canon, alias):
-                break
-
-    # Phase 2: Debit/Credit specific handling (Surgical Patch)
-    # This relies on the 'amount' specification in the map to find and normalize debit/credit columns.
-    amt_spec = mapping.get("amount")
-    if isinstance(amt_spec, dict):
-        for leg in ("debit", "credit"):
-            # If the canonical leg name already exists, skip.
-            if leg in current_columns:
-                continue
-
-            # Check configuration (normalized by load_header_map)
-            explicit_name = amt_spec.get(leg)
-            leg_aliases = amt_spec.get(f"{leg}_aliases", [])
-
-            # 1. Check if the exact name specified in the map exists in the CSV and map it
-            if isinstance(explicit_name, str) and map_alias(leg, explicit_name):
-                 continue 
-
-            # 2. If exact name didn't match or wasn't specified, check aliases.
-            if isinstance(leg_aliases, str): leg_aliases = [leg_aliases]
-            
-            if isinstance(leg_aliases, list):
-                for alias in leg_aliases:
-                    if map_alias(leg, alias):
-                        break
-
-    # Apply renames in a single batch operation
-    if rename_dict:
-        # Remove inplace=True (Pandas compatibility regression fix)
-        df = df.rename(columns=rename_dict)
-
-    if not headless and used:
-        # Sort for deterministic output
-        picks = ", ".join([f"{canon}<-{alias}" for canon, alias in sorted(used.items())])
-        print(f"-> Normalized headers via map ({picks})")
-    return df
-
 
 # --------------------------------------------------------------------------------------
 # Canonical normalization
@@ -526,6 +345,7 @@ def _normalize_canonical(
     date_format: str | None,
     strict_parse: bool,      # Explicitly pass strict configuration
     fail_threshold: float,   # Explicitly pass threshold
+    structural_drops: int = 0,
 ) -> pd.DataFrame:
     """Convert to canonical types and ensure required columns exist."""
     
@@ -538,25 +358,7 @@ def _normalize_canonical(
 
     df = df.copy()
 
-    # Date → datetime (skip if already datetime from fast path)
-    if not pd.api.types.is_datetime64_any_dtype(df["date"]):
-        if date_format:
-            df["date"] = pd.to_datetime(df["date"], format=date_format, errors="coerce")
-        else:
-            # Use cache=True for speedup
-            df["date"] = pd.to_datetime(df["date"], errors="coerce", dayfirst=dayfirst, cache=True)
-
-    # Ensure deterministic, timezone-naive dates (RC1 Regression Fix)
-    dtype = df["date"].dtype
-    try:
-        from pandas import DatetimeTZDtype  # pandas >=1.0
-        is_tzaware = isinstance(dtype, DatetimeTZDtype) or (getattr(dtype, "tz", None) is not None)
-    except Exception:
-        # very old pandas fallback
-        is_tzaware = getattr(dtype, "tz", None) is not None
-
-    if is_tzaware:
-        df["date"] = df["date"].dt.tz_localize(None)
+    df["date"] = parse_input_dates(df["date"], dayfirst=dayfirst, date_format=date_format)
 
     # Ensure string cols are clean (optimized sanitizer with fast skip)
     for col in ("counterparty", "memo", "category"):
@@ -578,7 +380,9 @@ def _normalize_canonical(
 
     # Validity check and Drop-Rate Guard (RC1 Requirement)
     bad_date = df["date"].isna()
-    bad_amt = df["amount"].isna()
+    bad_amt = df["amount"].isna() | df["amount"].isin([float("inf"), float("-inf")])
+    if pd.api.types.is_bool_dtype(df["amount"]):
+        bad_amt = pd.Series(True, index=df.index)
     invalid_mask = bad_date | bad_amt
     
     # reset_index: downstream audit attribution treats row identity as
@@ -586,24 +390,9 @@ def _normalize_canonical(
     # rule attribution for every row past the gap (4-Jul sweep F1).
     df_out = df[~invalid_mask].copy().reset_index(drop=True)
 
-    total = len(df)
-    dropped = int(invalid_mask.sum())
-
-    if dropped and not headless:
-        print(f"-> Dropped {dropped} row(s) with invalid date/amount")
-
-    # Apply drop rate guard logic
-    # Threshold is 0 if strict_parse is True, otherwise use the specified fail_threshold
-    thresh = 0.0 if strict_parse else fail_threshold
-    
-    if total > 0 and (dropped / total) > thresh:
-        msg = f"FATAL: Dropped {dropped}/{total} rows during normalization (> {thresh:.2%})."
-        if strict_parse:
-            # In strict mode, any drop is a failure (thresh=0.0)
-            msg = f"Strict parse: {msg}"
-        print(msg, file=sys.stderr)
-        # Raise SystemExit to ensure non-zero exit code for validation failure
-        raise SystemExit(2)
+    check_dropped_rows(total=len(df) + structural_drops, invalid=int(invalid_mask.sum()),
+                       malformed=structural_drops, strict=strict_parse,
+                       threshold=fail_threshold, headless=headless)
 
     return df_out
 
@@ -612,48 +401,20 @@ def _normalize_canonical(
 # Safe write helpers
 # --------------------------------------------------------------------------------------
 
-def _csv_safe_text(df: pd.DataFrame) -> pd.DataFrame:
-    """Optimized and NA-Safe: Escapes cells that could be interpreted as formulas."""
-    DANGER = ("=", "+", "-", "@", "\t")
-    # v0.9.1: "object" alone warns on pandas 3 (its default text dtype is 'str')
-    # and misses nullable "string" columns on pandas 2 -- pandas' documented
-    # cross-version form selects every text column on both majors.
-    obj = df.select_dtypes(include=["object", "string"])
-    if obj.empty:
-        return df
-
-    # Column-level pre-checks (Guarded Apply) to avoid scanning everything
-    cols_to_fix: List[str] = []
-    for c in obj.columns:
-        # Ensure NA safety during string operations
-        s = obj[c].astype(str).fillna("")
-        lead = s.str.lstrip(" ")
-        
-        # Identify rows that are dangerous (using na=False for safety)
-        is_dangerous = lead.str.startswith(DANGER, na=False)
-        
-        # Identify rows that are already safe (quoted)
-        is_safe = s.str.startswith("'", na=False)
-
-        # Needs fix if any row is dangerous AND not safe
-        if (is_dangerous & ~is_safe).any():
-            cols_to_fix.append(c)
-
-    # Modifying a copy of the DF to maintain function purity
-    df_out = df.copy()
-    for c in cols_to_fix:
-        s = df_out[c].astype(str).fillna("")
-        lead = s.str.lstrip(" ")
-        # CRITICAL FIX: NA-safe mask
-        mask = lead.str.startswith(DANGER, na=False) & ~s.str.startswith("'", na=False)
-        if mask.any():
-            df_out.loc[mask, c] = "'" + s[mask]
-    return df_out
+def _csv_safe_text(df: pd.DataFrame, *, reversible: bool = True) -> pd.DataFrame:
+    """Protect text exports, including literal apostrophes preceding a formula."""
+    protected = df.copy()
+    for column in df.select_dtypes(include=["object", "string"]):
+        protected[column] = encode_safe_text(df[column], reversible=reversible)
+    return protected
 
 
-def _timestamped(path: str) -> str:
-    base, ext = os.path.splitext(path)
-    return f"{base}_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}{ext}"
+def _open_fallback(path: str, encoding: str):
+    target = Path(path)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return tempfile.NamedTemporaryFile(mode="w", prefix=f"{target.stem}_{stamp}_",
+                                       suffix=target.suffix, dir=target.parent,
+                                       encoding=encoding, newline="", delete=False)
 
 
 def _ensure_parent_dir(path: str):
@@ -667,13 +428,16 @@ Note:
   injection protection during CSV output. Useful for benchmarks or CI runs.
 """
 
-def safe_write_csv(df: pd.DataFrame, path: str, verbose: bool, encoding: str) -> str:
+def safe_write_csv(df: pd.DataFrame, path: str, verbose: bool, encoding: str, *, reversible: bool = True) -> str:
     _ensure_parent_dir(path)
 
     # Allow disabling safe text via env (benchmarks)
-    if str(os.getenv("FINLANG_SAFE_TEXT", "1")).lower() not in ("0", "false", "no"):
+    if safe_text_enabled():
         # _csv_safe_text returns a modified copy
-        df = _csv_safe_text(df)
+        if not reversible and has_legacy_ambiguity(df):
+            print("WARNING: This export contains literal apostrophes that can be lost on re-import. "
+                  "Use --output-text-format reversible to preserve them.", file=sys.stderr)
+        df = _csv_safe_text(df, reversible=reversible)
     elif verbose:
         print("-> Skipping CSV injection protection (FINLANG_SAFE_TEXT=0)")
 
@@ -681,15 +445,13 @@ def safe_write_csv(df: pd.DataFrame, path: str, verbose: bool, encoding: str) ->
         df.to_csv(path, index=False, encoding=encoding)
         return path
     except PermissionError:
-        fb = _timestamped(path)
-        if verbose:
-            print(f"X Cannot write to {path} — file is open in another program.")
-            print(f"   -> Saving to fallback: {fb}")
-       # ... (inside PermissionError handling)
         try:
-            df.to_csv(fb, index=False, encoding=encoding)
+            with _open_fallback(path, encoding) as alternate:
+                fb = alternate.name
+                df.to_csv(alternate, index=False)
+            print(f"WARNING: Could not write {path}. CSV saved to {fb}", file=sys.stderr)
         except Exception as e:
-             print(f"FATAL: Failed to write to fallback {fb}: {e}", file=sys.stderr)
+             print(f"FATAL: Failed to write an alternate CSV for {path}: {e}", file=sys.stderr)
              raise
         return fb
     except Exception as e:
@@ -705,16 +467,13 @@ def safe_write_json(obj, path: str, verbose: bool) -> str:
             json.dump(obj, f, indent=2, ensure_ascii=False, default=str)
         return path
     except PermissionError:
-        fb = _timestamped(path)
-        if verbose:
-            print(f"X Cannot write to {path} — file is open in another program.")
-            print(f"   -> Saving to fallback: {fb}")
-        # ... (inside PermissionError handling)
         try:
-            with open(fb, "w", encoding="utf-8") as f:
-                json.dump(obj, f, indent=2, ensure_ascii=False, default=str)
+            with _open_fallback(path, "utf-8") as alternate:
+                fb = alternate.name
+                json.dump(obj, alternate, indent=2, ensure_ascii=False, default=str)
+            print(f"WARNING: Could not write {path}. Audit saved to {fb}", file=sys.stderr)
         except Exception as e:
-             print(f"FATAL: Failed to write JSON to fallback {fb}: {e}", file=sys.stderr)
+             print(f"FATAL: Failed to write an alternate audit for {path}: {e}", file=sys.stderr)
              raise
         return fb
     except Exception as e:
@@ -784,27 +543,23 @@ def _read_csv_hardened(
     *,
     encoding: str = "utf-8-sig", # Ensure default is BOM-safe
     fastio: bool = False,
+    header_map: Optional[dict] = None,
     decimal: str | None = None,
     thousands: str | None = None,
     headless: bool = False,
     strict_parse: bool = False, # Explicitly pass strict configuration
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, int]:
     """
     Robust CSV loader. Tries native parsing (fast path) first, then falls back
     to a string-only hardened path (locale-safe, injection-safe).
     """
-    import warnings
-    try:
-        import pandas.errors as pd_errors
-    except ImportError:
-        # Mock errors if pandas internals are restricted
-        class MockParserWarning(Warning): pass
-        class MockParserError(Exception): pass
-        pd_errors = type("MockErrors", (object,), {"ParserWarning": MockParserWarning, "ParserError": MockParserError})
+    def bank_columns(columns):
+        fields = source_headers(columns, header_map or {})
+        legs = {} if "amount" in fields else {k: fields[k] for k in ("debit", "credit") if k in fields}
+        return fields.get("date"), legs
 
     is_standard_locale = (decimal in (".", None)) and (thousands is None)
-    # Ensure on_bad_lines="skip" for robustness
-    base_kwargs = dict(encoding=encoding, on_bad_lines="skip")
+    base_kwargs = dict(encoding=encoding)
 
     # EU-friendly delimiter detection (Required for strict checks)
     sep = _detect_delimiter(path, encoding=encoding)
@@ -826,30 +581,18 @@ def _read_csv_hardened(
         
         for engine in engines:
             try:
-                with warnings.catch_warnings(record=True) as w:
-                    warnings.simplefilter("always", pd_errors.ParserWarning)
-                    # Attempt native parse (numbers/dates inferred)
-                    df = pd.read_csv(path, engine=engine, **base_kwargs)
-                
-                # Strict check: Header validation
+                df, structural_drops = read_bank_records(
+                    path, engine=engine, bank_columns=bank_columns,
+                    number_format=(decimal, thousands), **base_kwargs,
+                )
                 _validate_headers(df, strict=strict_parse, headless=headless)
-
-                bad_lines = [m for m in w if issubclass(m.category, pd_errors.ParserWarning)]
-                
-                # 1. Warn about bad lines (if any)
-                if bad_lines and not headless:
-                    print(f"-> Skipped {len(bad_lines)} malformed row(s) (Native Parse - {engine} engine)")
-                
-                # 2. Print the Engine (Always, unless headless) -> DEDENTED to line up with 'if' above
                 if not headless:
                     print(f"   (Engine: {engine})")
-
-                # 3. Return successfully (Just once!)
-                return df
-            except ImportError:
+                return df, structural_drops
+            except (ImportError, RetryDateReadWithC):
                 if engine == "pyarrow":
                     continue
-            except (ValueError, pd_errors.ParserError) as e:
+            except (ValueError, pd.errors.ParserError) as e:
                 # Catch strict check failures or parser errors
                 if strict_parse:
                     raise e
@@ -874,21 +617,16 @@ def _read_csv_hardened(
     last_error = None
     for engine in engines_to_try:
         try:
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always", pd_errors.ParserWarning)
-                df = pd.read_csv(path, engine=engine, **hardened_kwargs)
-                
-                # Strict check: Header validation
-                _validate_headers(df, strict=strict_parse, headless=headless)
-
-                bad_lines = [m for m in w if issubclass(m.category, pd_errors.ParserWarning)]
-                if bad_lines and not headless:
-                    print(f"-> Skipped {len(bad_lines)} malformed row(s) (Hardened Parse - {engine} engine)")
-                return df
-        except ImportError:
+            df, structural_drops = read_bank_records(
+                path, engine=engine, bank_columns=bank_columns,
+                number_format=(decimal, thousands), **hardened_kwargs,
+            )
+            _validate_headers(df, strict=strict_parse, headless=headless)
+            return df, structural_drops
+        except (ImportError, RetryDateReadWithC):
             if engine == "pyarrow":
                 continue
-        except (ValueError, pd_errors.ParserError) as e:
+        except (ValueError, pd.errors.ParserError) as e:
             # Catch strict check failures or parser errors
             last_error = e
             if strict_parse:
@@ -910,7 +648,41 @@ def _read_csv_hardened(
 # --------------------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------------------
+def _check_output_paths(args, locks, implicit_sources):
+    """Reserve every artifact that this invocation may write or clear before opening any."""
+    from finlang.utils.output_paths import require_distinct_outputs
+    from finlang.utils.report_artifacts import LOCK_FILE, report_directory_lock
+
+    sources = [args.input, args.map_path, args.reconcile, args.impact_rules, *(args.rules or ()), *implicit_sources]
+    destinations = [args.input_stats]
+    if not args.impact_rules:
+        destinations.extend([args.output, args.audit])
+    report_files = []
+    if args.verify_output_dir:
+        from finlang.tools.verify import VERIFY_ARTIFACTS
+        report_files.extend(Path(args.verify_output_dir) / name for name in VERIFY_ARTIFACTS)
+    if args.reconcile_output_dir:
+        from finlang.tools.reconcile import RECONCILE_ARTIFACTS
+        report_files.extend(Path(args.reconcile_output_dir) / name for name in RECONCILE_ARTIFACTS)
+    if args.impact_output_dir:
+        from finlang.tools.impact import IMPACT_ARTIFACTS
+        report_files.extend(Path(args.impact_output_dir) / name for name in IMPACT_ARTIFACTS)
+    directories = sorted({path.parent.resolve() for path in report_files})
+    require_distinct_outputs(sources, [*destinations, *report_files, *(d / LOCK_FILE for d in directories)])
+    for directory in directories:
+        locks.enter_context(report_directory_lock(directory))
+    # A later failure to parse the input or rulebook must not leave a previous PASS visible.
+    for path in report_files:
+        path.unlink(missing_ok=True)
+
+
 def main(args_list=None):
+    from contextlib import ExitStack
+    with ExitStack() as report_locks:
+        return _main(args_list, report_locks)
+
+
+def _main(args_list, report_locks):
     ap = argparse.ArgumentParser(description=f"FinLang — High-Performance Financial Rules Engine ({__version__})")
 
     ap.add_argument("--version", action="version", version=f"FinLang {__version__}",
@@ -925,6 +697,8 @@ def main(args_list=None):
     ap.add_argument("--audit-mode", choices=["none", "lite", "full"],
                     default=os.environ.get("FINLANG_AUDIT_MODE", "lite"),
                     help="Audit verbosity (overrides FINLANG_AUDIT_MODE).")
+    # The API requests the parser's own counts in its private request directory.
+    ap.add_argument("--_input-stats", dest="input_stats", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--headless", action="store_true", help="Suppress console status messages")
     ap.add_argument("--fastio", action="store_true", help="Use pyarrow engine for fast CSV IO")
     ap.add_argument("--timings", action="store_true", help="Print per-stage timing breakdown")
@@ -932,12 +706,12 @@ def main(args_list=None):
 
     # Internationalization and Strictness (RC1 Requirements)
     ap.add_argument("--strict-parse", action="store_true", help="Fail fast on mixed delimiters, bad headers, or excessive drops.")
-    ap.add_argument("--fail-threshold", type=float, default=0.01, help="Max allowed fraction of dropped rows after normalization (0 in strict).")
+    ap.add_argument("--fail-threshold", type=float, default=0.01, help="Max allowed fraction of input rows dropped (0 in strict).")
     # Updated default and help text to include 'auto'
     ap.add_argument("--encoding", default="utf-8-sig", help="Input file encoding (e.g. 'utf-8', 'latin-1', 'auto'). Default: utf-8-sig.")
     ap.add_argument("--decimal", default=".", help="Decimal separator for numeric fields (e.g., '.').")
     ap.add_argument("--thousands", default=None, help="Thousands separator for numeric fields (e.g., ',').")
-    ap.add_argument("--dayfirst", action="store_true", help="Parse ambiguous dates as DD/MM/YYYY (UK/EU style).")
+    ap.add_argument("--dayfirst", action="store_true", help="Read ambiguous dates day-first: 05/01/2026 means 5 January. The default is month-first (1 May).")
     ap.add_argument(
         "--reconcile-date-format",
         help=(
@@ -950,6 +724,9 @@ def main(args_list=None):
         ),
     )
     ap.add_argument("--date-format", default=None, help="Explicit strftime format for date parsing.")
+    ap.add_argument("--input-safe-text", action="store_true", help="Decode spreadsheet protection when rereading a FinLang export. Leave off for raw bank files.")
+    ap.add_argument("--output-text-format", choices=["legacy", "reversible"], default="legacy",
+                    help="Spreadsheet-protected text format. Legacy keeps historical CSV bytes; reversible preserves literal leading apostrophes on re-import.")
     ap.add_argument("--output-encoding", default="utf-8", help="Encoding for output CSV (e.g., 'utf-8', 'utf-8-sig').")
 
     # Verification flags (v0.7.6) — post-engine integrity check
@@ -1077,6 +854,19 @@ def main(args_list=None):
         if not args.reconcile_output_dir:
             print("FATAL: --reconcile-html requires --reconcile-output-dir.", file=sys.stderr); sys.exit(2)
 
+    if not 0 <= args.fail_threshold <= 1:
+        ap.error("--fail-threshold must be a finite fraction from 0 to 1")
+    try:
+        pack_names = [word.strip() for word in args.include_pack.split(",") if word.strip()]
+        packs = [(name, _read_pack_resource(name)) for name in pack_names]
+        bank_map = default_map_resource() if not args.map_path else None
+        sources = [resource.source for _, resource in packs if resource]
+        if bank_map:
+            sources.append(bank_map.source)
+        _check_output_paths(args, report_locks, sources)
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
+
     # Check pyarrow if fastio is requested
     if args.fastio:
         try:
@@ -1100,19 +890,11 @@ def main(args_list=None):
     try:
         # 1) Rules
         log("1. Parsing rules file(s)...")
-        pack_list = [s.strip() for s in args.include_pack.split(",") if s.strip()] if args.include_pack else []
         rules_files = args.rules or []
 
-        combined_rules_path = _combine_rules(rules_files, pack_list)
+        combined_rules_path, rules = _combine_rules(rules_files, packs)
         if not combined_rules_path or not combined_rules_path.exists():
             sys.exit(2) # Exit if rule combination failed fatally
-
-        rules = parse_fin_rules(str(combined_rules_path))
-        if not rules:
-            # Ensure user knows if file was >0 bytes but contained no valid rules
-            if combined_rules_path.stat().st_size > 0:
-                 print("FATAL: No valid rules found in provided file(s)/packs.", file=sys.stderr)
-            sys.exit(2)
 
         if not args.headless:
             names = [r.get("name", "<unnamed>") for r in rules]
@@ -1120,9 +902,29 @@ def main(args_list=None):
             print(f"-> Parsed {len(rules)} rule(s): {preview}")
         t_rules = time.perf_counter()
 
+        # Resolve the date source before CSV readers can infer a numeric or UTC value.
+        header_map: Optional[dict] = None
+        if getattr(args, "map_path", None):
+            try:
+                header_map = load_header_map(args.map_path)
+            except FileNotFoundError:
+                print(f"(Warning) Mapping file not found: {args.map_path}. Continuing without it.", file=sys.stderr)
+            except Exception as e:
+                print(f"(Warning) Failed to load mapping file '{args.map_path}': {e}. Continuing.", file=sys.stderr)
+        else:
+            # (RC1a Patch): Ensure default map loading uses the robust, normalizing loader logic.
+            try:
+                header_map = load_header_map(default_resource=bank_map)
+                if not args.headless and header_map:
+                    print("-> Loaded default mapping: bank.map.json")
+            except Exception as e:
+                if not args.headless:
+                    print(f"(Warning) Failed to load or normalize default mapping: {e}. Continuing.")
+                header_map = {}
+
         # 2) Read CSV
         log(f"2. Loading {os.path.basename(args.input)}...")
-        
+
         # Handle auto encoding detection
         input_encoding = args.encoding
         if input_encoding.lower() == "auto":
@@ -1130,10 +932,11 @@ def main(args_list=None):
 
         try:
             # Pass configuration explicitly to _read_csv_hardened
-            df = _read_csv_hardened(
+            df, structural_drops = _read_csv_hardened(
                 args.input,
                 encoding=input_encoding,
                 fastio=args.fastio,
+                header_map=header_map,
                 decimal=args.decimal,
                 thousands=args.thousands,
                 headless=args.headless,
@@ -1149,79 +952,19 @@ def main(args_list=None):
         except Exception as e:
             print(f"FATAL: Failed to read CSV '{args.input}': {type(e).__name__}: {e}", file=sys.stderr)
             sys.exit(1)
+        split_amount = df.attrs.pop("bank_leg_amount", None)
+        if args.input_safe_text:
+            from finlang.utils.safe_text import decode_safe_frame
+            df = decode_safe_frame(df)
         t_read = time.perf_counter()
 
-        # 3) Header mapping (map file or default)
-        header_map: Optional[dict] = None
-        if getattr(args, "map_path", None):
-            try:
-                header_map = load_header_map(args.map_path)
-            except FileNotFoundError:
-                print(f"(Warning) Mapping file not found: {args.map_path}. Continuing without it.", file=sys.stderr)
-            except Exception as e:
-                print(f"(Warning) Failed to load mapping file '{args.map_path}': {e}. Continuing.", file=sys.stderr)
-        else:
-            # (RC1a Patch): Ensure default map loading uses the robust, normalizing loader logic.
-            try:
-                map_text = _load_default_bank_map_text()
-                if map_text and map_text.strip():
-                     # Use a temporary file to utilize the normalization logic in load_header_map
-                     # Use utf-8-sig for writing the temp file to match load_header_map expectation
-                     tmpf_path = None
-                     try:
-                         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json", encoding="utf-8-sig") as tmpf:
-                            tmpf.write(map_text)
-                            tmpf_path = tmpf.name
-                         header_map = load_header_map(tmpf_path)
-                     finally:
-                        # Ensure cleanup of temp file
-                        if tmpf_path and os.path.exists(tmpf_path):
-                             os.remove(tmpf_path)
-                else:
-                     header_map = {}
-                     
-                if not args.headless and header_map:
-                    print("-> Loaded default mapping: bank.map.json")
-            except Exception as e:
-                if not args.headless:
-                    print(f"(Warning) Failed to load or normalize default mapping: {e}. Continuing.")
-                header_map = {}
+        df = apply_header_map(df, header_map or {}, headless=args.headless)
 
-        if header_map:
-            # apply_header_map returns the modified dataframe and handles normalization
-            df = apply_header_map(df, header_map, headless=args.headless)
-
-        # Ensure lowercased headers for downstream logic (redundant if apply_header_map called, but safe)
-        df.columns = [str(c).strip().lower() for c in df.columns]
-
-        # Debit/credit synthesis or amount conversion (if not handled by native parse)
-        
-        # (RC1a Patch): Since apply_header_map normalizes aliases to 'debit' and 'credit', 
-        # we check for these canonical names directly.
-        have_debit = "debit" in df.columns
-        have_credit = "credit" in df.columns
-
-        # Synthesis logic
-        if "amount" not in df.columns and (have_debit or have_credit):
-            # If amount is missing but debit/credit exist, synthesize it.
-            # We must use _to_number here as the data might be strings if read via hardened path.
-            # Use canonical names 'debit'/'credit' and .get() for safety if only one exists.
-            # ✅  Fixed — index-aligned zero Series fallback
-            debit_series  = _to_number(
-                df["debit"] if "debit" in df.columns else pd.Series(0, index=df.index),
-                decimal=args.decimal, thousands=args.thousands
-            )
-            credit_series = _to_number(
-                df["credit"] if "credit" in df.columns else pd.Series(0, index=df.index),
-                decimal=args.decimal, thousands=args.thousands
-            )
-            
-            # Calculate amount: Credit - Debit (using absolute values for safety)
-            df["amount"] = credit_series.fillna(0).abs() - debit_series.fillna(0).abs()
+        if split_amount is not None:
+            df["amount"] = split_amount
             if not args.headless:
-                # Logging here confirms synthesis occurred; specific column picks logged in apply_header_map
                 print("-> Synthesized 'amount' from debit/credit columns (credit - debit, abs-safe)")
-        
+
         elif "amount" in df.columns and not pd.api.types.is_numeric_dtype(df["amount"]):
             # If amount exists but is not numeric (hardened path), convert it.
             df["amount"] = _to_number(df["amount"], decimal=args.decimal, thousands=args.thousands)
@@ -1229,13 +972,16 @@ def main(args_list=None):
 
         # 4) Canonical normalization
         # Pass configuration explicitly to _normalize_canonical
+        rows_read = len(df) + structural_drops
+        missing_custom_memo = bool(args.map_path) and "memo" not in df.columns
         df = _normalize_canonical(
             df,
             headless=args.headless,
             dayfirst=args.dayfirst,
             date_format=args.date_format,
             strict_parse=args.strict_parse,
-            fail_threshold=args.fail_threshold
+            fail_threshold=args.fail_threshold,
+            structural_drops=structural_drops,
         )
         
         # Check if normalization failed fatally or dropped all rows.
@@ -1254,15 +1000,28 @@ def main(args_list=None):
         # 4b) Impact analysis mode (SOL-105): one frame, two passes,
         # vectorised diff. Replaces the normal engine+write flow — an
         # analysis run, not a production run (no categorised output).
+        candidate_rules = []
         if args.impact_rules:
             log("3. Impact analysis: parsing candidate rulepack...")
-            impact_combined_path = _combine_rules([args.impact_rules], [])
+            impact_combined_path, candidate_rules = _combine_rules([args.impact_rules], [])
             if not impact_combined_path or not impact_combined_path.exists():
                 sys.exit(2)
-            candidate_rules = parse_fin_rules(str(impact_combined_path))
-            if not candidate_rules:
-                print("FATAL: No valid rules found in --impact-rules file.", file=sys.stderr)
-                sys.exit(2)
+        input_warnings = []
+        if missing_custom_memo and any(
+            condition.lower().split(maxsplit=1)[:1] == ["memo"]
+            for rule in (*rules, *candidate_rules) for condition in rule["match"]
+        ):
+            message = ("A rule matches on memo, but the custom map supplies no input memo. "
+                       "Map your memo column if it should be used.")
+            input_warnings.append(message)
+            print(f"WARNING: {message}", file=sys.stderr)
+        if args.input_stats:
+            with args.input_stats.open("x", encoding="utf-8") as stats_file:
+                json.dump({"rows_in": rows_read, "rows_dropped": rows_read - len(df),
+                           "rows_malformed": structural_drops,
+                           "input_warnings": input_warnings}, stats_file)
+
+        if args.impact_rules:
             os.makedirs(args.impact_output_dir, exist_ok=True)
 
             from finlang.tools.impact import run_impact, format_summary
@@ -1309,7 +1068,8 @@ def main(args_list=None):
 
         # 6) Writes
         log(f"4. Writing {len(df)} rows to {os.path.basename(args.output)}...")
-        out_path = safe_write_csv(df, args.output, verbose=not args.headless, encoding=args.output_encoding)
+        out_path = safe_write_csv(df, args.output, verbose=not args.headless, encoding=args.output_encoding,
+                                  reversible=args.output_text_format == "reversible")
 
         audit_path = None
         if args.audit and args.audit_mode != "none":
@@ -1356,6 +1116,11 @@ def main(args_list=None):
                 thousands=args.thousands,
                 dayfirst=args.dayfirst,
                 date_format=args.date_format,
+                header_map=header_map or {},
+                input_encoding=input_encoding,
+                output_encoding=args.output_encoding,
+                input_safe_text=args.input_safe_text,
+                output_text_format=args.output_text_format if safe_text_enabled() else "raw",
             )
             if args.verify_html and args.verify_output_dir:
                 from finlang.tools.verify_html import generate_html_report as _verify_html
@@ -1389,7 +1154,9 @@ def main(args_list=None):
                     ml_output=args.reconcile,
                     reconcile_fields=reconcile_fields,
                     output_dir=args.reconcile_output_dir,
-                    audit_path=args.audit,
+                    audit_path=audit_path,
+                    finlang_encoding=args.output_encoding,
+                    original_text=df,
                     headless=args.headless,
                     emit_html=args.reconcile_html,
                     identity_fields=identity_fields,
@@ -1398,6 +1165,8 @@ def main(args_list=None):
                     # different date convention from --input, so it gets its own
                     # format flag; otherwise reconcile infers from the column.
                     ml_date_format=args.reconcile_date_format,
+                    original_flags=df["flags"].array if any(
+                        field.lower() == "flags" for field in reconcile_fields) else None,
                 )
             except FileNotFoundError as e:
                 print(f"FATAL: {e}", file=sys.stderr)

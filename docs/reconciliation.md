@@ -7,6 +7,12 @@ Reconciliation compares FinLang's deterministic categorisation against an extern
 
 ---
 
+Every selected key component needs a value on both sides. Duplicate column names, including case variants, make the reference ambiguous and stop comparison. A local-date timestamp such as 13/01/2026 09:00 can supply evidence for the date order of the reference file. If no rows pair, the JSON match rate is null and the HTML says “no paired rows”.
+
+The CLI reads its own export using the selected output encoding. It compares the original text of a spreadsheet-protected result such as +Income against the external category. In a saved-file comparison an audit entry can supply the original value for a rule-written field. When reusing an output directory, the next comparison replaces the previous run’s Reconcile files, including identity diagnostics.
+
+Only one job can write to a report directory at a time. Concurrent jobs can use separate directories. The operating system releases the lock when the writer exits. Leave the small `.finlang-reports.lock` file in place between runs.
+
 ## 🎯 Quick Navigation
 
 **I want to…**
@@ -259,12 +265,17 @@ Machine-readable summary. Contains:
 - `total_rows`, `matches`, `mismatches`, `match_rate_percent`
 - `perfect_match` — boolean (closes any rounding ambiguity around the percent)
 - `audit_entries_loaded` — count of audit entries indexed by row. Sentinel: `0` = no audit requested, `-1` = requested but unloadable, `>0` = loaded count
+- `audit_capped` — `true` when the audit trail stopped at its entry limit (`FINLANG_AUDIT_MAX`, default 5000). Rules that ran after the limit were not recorded for any row, so every mismatch row's rule column reads `rule not recorded (audit limit)` rather than naming a rule that may not have decided it
 - `duration_seconds`
 - `status` — `"PASS"` or `"REVIEW REQUIRED"`
 
 ### 📊 `reconcile_mismatches.csv` *(written when mismatches > 0)*
 
 One row per disagreement. Columns: `row_number`, `date`, `amount`, `counterparty`, `differing_fields`, `ml_<field>` and `finlang_<field>` for each reconcile field, `finlang_rule_matched`, `finlang_audit_reason`. **Rows ordered by `row_number`** — positional honesty, no severity-driven reordering.
+
+For a category disagreement, `finlang_rule_matched` names the last rule that wrote the category. For a flags disagreement, it names the rule that added each flag present only in FinLang's output. For example, if FinLang has `LargeTxn FX` and the other system has `FX`, the report names the rule that added `LargeTxn`. Reapplying an existing flag gives its rule no new attribution. When FinLang writes `+VIP Z` to CSV with a leading spreadsheet-protection apostrophe, the CLI can compare it with the external `+VIP Z` using the original flag text. A literal apostrophe in the original flag remains significant. When comparing saved files, an audit entry that records the flag value can identify the added quote. The comparison still detects a different flag order, spacing or a flag found only in the other system. Those differences alone have no attributable FinLang flag. If a leading apostrophe in the external file could be a spreadsheet escape, the report only attributes flags that are missing under either interpretation.
+
+A single attributable result uses the plain rule name. When several fields differ, the existing cell labels the rule for each field in comparison order, such as `category: Energy: Shell; flags: Large payment`. Several disputed FinLang flags are labelled individually, such as `flags[LargeTxn]` and `flags[FX]`, in output order. If the flag lists differ but no FinLang-only token can be identified, the mixed-field cell says `flags: no FinLang-only flag identified`. This can happen when the same flags appear in a different order. A field whose writer is missing from the audit says `no recorded rule` alongside an attributable field. If no field has an attributable rule, the cell is blank. The reason column uses the same labels for available first match conditions.
 
 ### 🌐 `reconcile_report.html` *(written when `--reconcile-html` is set)*
 

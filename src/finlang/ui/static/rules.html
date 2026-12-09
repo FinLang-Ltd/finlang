@@ -19,7 +19,7 @@
   <div class="wrap">
     <div class="head" style="margin-bottom:24px">
       <h1>Rules</h1>
-      <p class="lede">Build a rule step by step on the left; it lands in your rules file on the right. Every check is made by the engine itself, which reads the rules back to you in plain English.</p>
+      <p class="lede">Build a rule on the left or edit the rules file on the right. Check syntax to see how the engine parsed your conditions and actions.</p>
     </div>
     <div class="two">
       <section aria-label="Build a rule">
@@ -73,13 +73,10 @@
           <div class="card" id="readback" style="display:none;margin-top:12px">
             <div class="t">What the engine understood</div>
             <div id="rb"></div>
-            <div class="hint" style="margin-top:8px">Read back from the engine's own
-              tokeniser: the same code that fires the rules produced this, so what
-              it says here is what a run does.</div>
+            <div class="hint" style="margin-top:8px">Text matching ignores case. In a <code>~</code> pattern, each
+              <code>*</code> matches any number of characters, including zero. Spaces inside the quotes count.</div>
           </div>
-          <div class="hint" style="margin-top:12px">Checked by the real engine via
-            <code>/rules/validate</code>; the Workbench has no parser of its own, so "valid here" and
-            "valid in a run" are the same fact. Drafts autosave in this browser. Rules run in file order and the
+          <div class="hint" style="margin-top:12px">The engine checks the draft via <code>/rules/validate</code>. Drafts autosave in this browser. Rules run in file order and the
             <b>last rule that sets the category decides it</b> (a rule that only adds flags doesn't), so put specific rules after general ones.</div>
         </div>
       </section>
@@ -197,42 +194,63 @@ $("insert").onclick = () => {
 $("dup").onclick = () => { /* keep match/set, clear nothing: user edits the pattern */
   window.scrollTo({top:0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
 };
+let fileHandle = null;
+let documentID = 0, loading = false, saving = false;
+function saveGate(){ $("save").disabled = loading || saving; }
+function newDocument(){ fileHandle = null; return ++documentID; }
+$("fname").addEventListener("input", () => { newDocument(); loading = false; saveGate(); });
 $("load").onclick = () => $("loadf").click();
 $("loadf").onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
-  $("ed").value = await f.text(); $("fname").value = f.name;
-  localStorage.setItem(DRAFT, $("ed").value); localStorage.setItem(DRAFTNAME, f.name);
-  check();
-};
-let fileHandle = null;   // File System Access: first save picks the place, later saves write there
-$("save").onclick = async () => {
-  const name = $("fname").value || "rules.fin";
-  if (window.showSaveFilePicker){
-    try {
-      if (!fileHandle){
-        fileHandle = await showSaveFilePicker({
-          suggestedName: name,
-          types: [{description: "FinLang rules", accept: {"text/plain": [".fin"]}}],
-        });
-        $("fname").value = fileHandle.name;
-        localStorage.setItem(DRAFTNAME, fileHandle.name);
-      }
-      const w = await fileHandle.createWritable();
-      await w.write($("ed").value); await w.close();
-      const v = $("verdict"); v.className = "ok"; v.style.display = "block";
-      v.textContent = `Saved to ${fileHandle.name}`;
-      return;
-    } catch(e){
-      if (e.name === "AbortError") return;   // user cancelled the picker
-      fileHandle = null;                     // permission lost etc - fall through
-    }
+  const id = newDocument();
+  e.target.value = "";
+  loading = true; saveGate();
+  try {
+    const text = await f.text();
+    if (id !== documentID) return;
+    $("ed").value = text; $("fname").value = f.name;
+    localStorage.setItem(DRAFT, text); localStorage.setItem(DRAFTNAME, f.name);
+    check();
+  } catch(e){
+    if (id === documentID) { const v = $("verdict"); v.className = "err"; v.style.display = "block"; v.textContent = "Load failed: " + e.message; }
+  } finally {
+    if (id === documentID) { loading = false; saveGate(); }
   }
-  // Firefox/Safari: no picker API - plain download
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([$("ed").value], {type:"text/plain"}));
-  a.download = name; a.click();
 };
-$("fname").addEventListener("input", () => { fileHandle = null; });  // new name = new file
+$("save").onclick = async () => {
+  if (saving || loading) return;
+  const id = documentID, name = $("fname").value || "rules.fin", text = $("ed").value;
+  if (!window.showSaveFilePicker){
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], {type:"text/plain"}));
+    a.download = name; a.click();
+    return;
+  }
+  saving = true; saveGate();
+  try {
+    const dest = fileHandle || await showSaveFilePicker({
+      suggestedName: name, types: [{description: "FinLang rules", accept: {"text/plain": [".fin"]}}],
+    });
+    if (id !== documentID) return;
+    const w = await dest.createWritable();
+    await w.write(text); await w.close();
+    if (id !== documentID) return;
+    fileHandle = dest;
+    $("fname").value = dest.name;
+    localStorage.setItem(DRAFTNAME, dest.name);
+    if (text === $("ed").value) {
+      const v = $("verdict"); v.className = "ok"; v.style.display = "block";
+      v.textContent = "Saved to " + dest.name;
+    }
+  } catch(e){
+    if (id === documentID && e.name !== "AbortError"){
+      fileHandle = null;
+      const v = $("verdict"); v.className = "err"; v.style.display = "block"; v.textContent = "Save failed: " + e.message;
+    }
+  } finally {
+    saving = false; saveGate();
+  }
+};
 $("check").onclick = check;
 /* Only the latest check of the draft as it stands may give the verdict. Each
    check takes a number and keeps the text it sent; a reply from a check that
@@ -292,20 +310,20 @@ async function check(){
    the structure comes from the engine's own parse_condition/parse_action via
    /rules/validate, so this never interprets syntax, only phrases it. ------- */
 function englishMatch(p){
-  const q = s => `<b style="color:var(--amber)">${escT(s)}</b>`;
+  const field = `<i>${escT(p.field)}</i>` + (p.field === "amount" && p.op === "~" ? " as text" : "");
+  const q = s => `<b style="color:var(--amber);white-space:pre-wrap">${escT(s)}</b>`;
+  const literal = s => q('"' + s + '"');
   if (p.op === "in" && Array.isArray(p.value))
-    return `<i>${p.field}</i> is between ${q(p.value[0])} and ${q(p.value[1])}`;
-  if (p.op === "=="){
-    return `<i>${p.field}</i> is exactly ${q(p.value)}`;
-  }
-  // op === "~": phrase by wildcard shape
+    return `${field} is between ${q(p.value[0])} and ${q(p.value[1])}`;
   const v = String(p.value);
-  const starts = v.startsWith("*"), ends = v.endsWith("*");
+  if (p.op === "==" || !v.includes("*"))
+    return `${field} is exactly ${p.field === "amount" && p.op === "==" ? q(v) : literal(v)}`;
+  if (/^\*+$/.test(v)) return `${field} matches any text`;
   const core = v.replace(/^\*/, "").replace(/\*$/, "");
-  if (starts && ends) return `<i>${p.field}</i> contains ${q(core)}`;
-  if (ends)           return `<i>${p.field}</i> starts with ${q(core)}`;
-  if (starts)         return `<i>${p.field}</i> ends with ${q(core)}`;
-  return `<i>${p.field}</i> is exactly ${q(v)} <span style="color:var(--muted)">(no wildcard: ~ without * matches exactly)</span>`;
+  if (core.includes("*")) return `${field} matches the pattern ${literal(v)}`;
+  if (v.startsWith("*") && v.endsWith("*")) return `${field} contains ${literal(core)}`;
+  if (v.startsWith("*")) return `${field} ends with ${literal(core)}`;
+  return `${field} starts with ${literal(core)}`;
 }
 function englishSet(p){
   const q = s => `<b style="color:var(--green)">${escT(s)}</b>`;
@@ -319,12 +337,18 @@ function englishSet(p){
 function readback(rules){
   const host = $("rb");
   if (!rules.length){ $("readback").style.display = "none"; return; }
-  host.innerHTML = rules.map(r =>
-    `<div style="margin:10px 0;font-size:14.5px;line-height:1.65">` +
+  host.innerHTML = rules.map(r => {
+    const hasAmountPattern = r.match.some(p => p.field === "amount" && p.op === "~");
+    const trimmed = ["counterparty", "memo", "category"].filter(field =>
+      r.match.some(p => p.field === field && typeof p.value === "string" && /^\s|\s$/.test(p.value)));
+    return `<div style="margin:10px 0;font-size:14.5px;line-height:1.65">` +
     `<span style="font-family:var(--mono);font-weight:600;color:var(--purple)">${escT(r.name)}</span><br>` +
     `When ${r.match.map(englishMatch).join(" <b>and</b> ")},<br>` +
     `then ${r.set.map(englishSet).join(", and ")}.` +
-    `</div>`).join("");
+    (hasAmountPattern ? `<div class="hint">After import, the number 12 can appear as <code>12.0</code> in a text match. Use <code>amount == 12</code> to match the numeric value.</div>` : "") +
+    (trimmed.length ? `<div class="hint">FinLang trims spaces from the ends of incoming ${trimmed.join(", ")} values.</div>` : "") +
+    `</div>`;
+  }).join("");
   $("readback").style.display = "block";
 }
 function escT(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}

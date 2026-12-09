@@ -5,6 +5,42 @@
  * words. The lockup and status fail soft; the failure messages need this file.
  */
 "use strict";
+function flCsvRows(text){
+  // RFC-4180 CSV parse: double-quotes protect commas AND newlines; "" is a
+  // literal quote. Whole-text scan (not line-split) so a quoted field carrying
+  // an embedded newline stays ONE field instead of splitting into phantom rows.
+  // The artefact users download is the engine's own output_csv, untouched.
+  const rows = []; let row = [], cur = "", q = false;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++){
+    const ch = s[i];
+    if (q){
+      if (ch === '"'){ if (s[i+1] === '"'){ cur += '"'; i++; } else q = false; }
+      else cur += ch;
+    } else if (ch === '"'){ q = true; }
+    else if (ch === ","){ row.push(cur); cur = ""; }
+    else if (ch === "\r" || ch === "\n"){
+      if (ch === "\r" && s[i + 1] === "\n") i++;
+      row.push(cur); rows.push(row); row = []; cur = "";
+    }
+    else cur += ch;
+  }
+  if (cur !== "" || row.length){ row.push(cur); rows.push(row); }
+  return rows;
+}
+function flInputNotice(stats){
+  const messages = [...(stats.input_warnings || [])];
+  const n = stats.rows_dropped;
+  if (n > 0) {
+    const malformed = stats.rows_malformed || 0;
+    const reasons = [];
+    if (malformed) reasons.push(`${malformed} with too many CSV columns`);
+    if (n > malformed) reasons.push(malformed ? `${n - malformed} with an invalid date or amount` : "invalid date or amount");
+    messages.unshift(`${n} ${n === 1 ? "row" : "rows"} dropped (${reasons.join(", ")}).`);
+  }
+  return messages.join(" ");
+}
+
 /* The engine's reason for a refusal, in its own words: the last FATAL line of
    its output, else its last error line, else the API's short message - never
    the JSON wrapper. Shared by every screen so a failure reads the same

@@ -42,7 +42,7 @@ These fields **must exist** after mapping (or be synthesized):
 
 | Field | Purpose | Accepted Input | Notes |
 |-------|---------|----------------|-------|
-| `date` | Transaction date | `YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY` | Use `--dayfirst` for UK/EU formats. |
+| `date` | Transaction date | `YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY` | Use `--dayfirst` for day-first files. ISO dates work with either setting. |
 | `counterparty` | Payee/vendor/merchant | Any text string | Primary matching field for rules. |
 | `amount` | Transaction value | Signed numeric (e.g., `-45.99`, `1234.56`) | Or synthesized from `debit`/`credit`. |
 
@@ -77,7 +77,7 @@ rule "Flag pending items" {
 }
 ```
 
-📌 Extra columns not in the canonical list are **passed through unchanged** to the output.
+Extra columns keep their text, including leading zeros and literal values such as `NA`. Spreadsheet protection can prefix specially formatted text with an apostrophe on export. Use `--input-safe-text` to read a protected FinLang export again.
 
 ---
 
@@ -167,8 +167,10 @@ src/finlang/mapping/bank.map.json
 3. Maps matched columns to canonical names.  
 4. For `amount`:
    - If a header matches any in `amount.aliases` → that column is the **amount**.
-   - Else, if both `debit` and `credit` headers are present → FinLang **synthesizes** `amount`.
+   - If either `debit` or `credit` is present and there is no amount column, FinLang can calculate `amount` as absolute credit minus absolute debit. A missing or blank leg counts as zero. A nonempty unreadable leg counts as an invalid amount for the entire transaction.
    - Else → FinLang errors (missing required columns).
+
+Verification rereads the bank file with the same map. Headers are matched after trimming spaces and folding case. For `Posted_Date` and `POSTED_DATE`, a map can select the second column as `posted_date.1`. If that name already exists in the file, the repeated column gets the next available suffix. Both CSV readers use this naming rule.
 
 ---
 
@@ -181,7 +183,7 @@ finlang --input bank.csv --output out.csv --rules my_rules.fin --map my_bank.map
 ```
 
 📌 **Important:** Providing a custom map **replaces** the default bundled map entirely.  
-It does **not merge** — only the specified mappings will be used.
+Include any aliases your rules need. For example, add `"memo": ["Notes"]` if a rule reads `memo` and the bank calls the column `Notes`. FinLang warns when a custom map leaves a memo rule without an input memo.
 
 📌 **Tip:** Run with `--strict-parse` to validate header alignment early.
 

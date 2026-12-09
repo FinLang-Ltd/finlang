@@ -27,16 +27,17 @@
         <div class="t" data-n="1">Your file</div>
         <label for="input_csv">Transactions CSV</label>
         <input type="file" id="input_csv" accept=".csv" required>
+        <label for="dayfirst">Input date order</label>
+        <select id="dayfirst"><option value="">Month-first (default): 05/01/2026 = 1 May</option><option value="1">Day-first: 05/01/2026 = 5 January</option></select>
         <details id="locale">
-          <summary>My file isn't a UK/US-style CSV</summary>
-          <label for="dayfirst">Day-first dates (31/01/2026)</label>
-          <select id="dayfirst"><option value="">No</option><option value="1">Yes</option></select>
+          <summary>Number format, encoding and column mapping</summary>
           <label for="decimal">Decimal separator</label>
           <input type="text" id="decimal" placeholder="." maxlength="1">
           <label for="thousands">Thousands separator</label>
           <input type="text" id="thousands" placeholder="(none)" maxlength="1">
           <label for="encoding">Encoding</label>
           <input type="text" id="encoding" placeholder="utf-8-sig">
+          <label><input type="checkbox" id="input_safe_text"> Read a spreadsheet-safe FinLang export</label>
           <label for="map_file">Header mapping (.json)</label>
           <input type="file" id="map_file" accept=".json">
           <span class="why">Needed if your columns aren't called date, amount, counterparty and memo.</span>
@@ -129,7 +130,7 @@ function snapshot(){
     input: $("input_csv").files[0], baseMode: $("base_mode").value, baseFile: $("base_file").files[0] || null,
     pack: $("include_pack").value, candMode: $("cand_mode").value, candFile: $("cand_file").files[0] || null,
     draft: $("cand_mode").value === "draft" ? draftRules() : null,
-    map: $("map_file").files[0] || null, dayfirst: $("dayfirst").value, decimal: $("decimal").value,
+    map: $("map_file").files[0] || null, inputSafeText: $("input_safe_text").checked, dayfirst: $("dayfirst").value, decimal: $("decimal").value,
     thousands: $("thousands").value, encoding: $("encoding").value, html: $("impact_html").checked,
   };
 }
@@ -150,6 +151,7 @@ $("f").onsubmit = async ev => {
     if (R.candMode==="file") fd.append("impact_rules", R.candFile);
     else fd.append("impact_rules", R.draft, "workbench_draft.fin");
     if (R.map) fd.append("map_file", R.map);
+    if (R.inputSafeText) fd.append("input_safe_text","true");
     if (R.dayfirst) fd.append("dayfirst","true");
     if (R.decimal) fd.append("decimal", R.decimal);
     if (R.thousands) fd.append("thousands", R.thousands);
@@ -188,15 +190,21 @@ function showResults(){
 function render(){
   const b = state.resp, s = b.summary || {};
   const changed = b.stats.behavioural_changes_found;
+  const sameOutcome = s.rows_compared != null && s.behavioural_changed != null
+    ? s.rows_compared - s.behavioural_changed : null;
+  const creditNote = s.attribution_changed
+    ? ` Only the credited rule changes on ${s.attribution_changed} ${s.attribution_changed === 1 ? "row" : "rows"}.` : "";
+  const inputNotice = flInputNotice(b.stats);
   if (changed)
     banner("findings", `${s.behavioural_changed ?? "Some"} row(s) change behaviour: review before switching`,
-      `${s.rows_stable ?? "?"} of ${s.rows_compared ?? "?"} stay the same.` +
-      (s.status ? ` Status: ${s.status}.` : ""));
+      `${sameOutcome ?? "?"} of ${s.rows_compared ?? "?"} keep the same outcome.` + creditNote +
+      (s.status ? ` Status: ${s.status}.` : "") + (inputNotice ? ` ${inputNotice}` : ""));
   else
-    banner("clean", "No behavioural changes",
-      `${s.rows_compared ?? "?"} rows compared. Differences in which rule gets the credit, if any, are listed below and never count as a change.`);
+    banner(inputNotice ? "findings" : "clean", "No behavioural changes",
+      `${s.rows_compared ?? "?"} rows compared.` + creditNote +
+      (inputNotice ? ` ${inputNotice}` : ""));
 
-  const tabs = [["summary", sumTab(b)]];
+  const tabs = [["summary", sumTab(b, sameOutcome)]];
   if (b.changes_csv && b.changes_csv.trim()) tabs.push(["changes", csvTab(b.changes_csv)]);
   if (b.report_html) tabs.push(["impact report",
     `<iframe sandbox="" srcdoc="${b.report_html.replace(/&/g,"&amp;").replace(/"/g,"&quot;")}"></iframe>`]);
@@ -206,24 +214,24 @@ function render(){
   showResults();
   $("banner").focus();
 }
-function sumTab(b){
+function sumTab(b, sameOutcome){
   const s = b.summary || {};
   let h = "";
-  if (s.rows_compared != null)
+  if (sameOutcome != null)
     h += flDonut(
-      [{label: "stay the same", value: s.rows_stable || 0, color: "#3ad6a5"},
+      [{label: "same outcome", value: sameOutcome, color: "#3ad6a5"},
        {label: "change behaviour", value: s.behavioural_changed || 0, color: "#f5b544"}],
       {title: `${s.rows_compared} rows compared`,
        centre: `${s.behavioural_changed || 0}`});
   // category flows: old -> new counts, straight from changes_csv
   if (b.changes_csv && b.changes_csv.trim()){
-    const L = b.changes_csv.replace(/\r/g,"").trim().split("\n").map(csvSplit);
+    const L = flCsvRows(b.changes_csv);
     const oi = L[0].indexOf("old_category"), ni = L[0].indexOf("new_category");
     if (oi >= 0 && ni >= 0){
       const flows = new Map();
       let other = 0;
       for (const r of L.slice(1)){
-        if ((r[oi] || "") === (r[ni] || "")){ other++; continue; }   // same category: flags/status/rule moved
+        if ((r[oi] || "") === (r[ni] || "")){ other++; continue; }   // another field or its writer changed
         const k = `${r[oi] || "(none)"} → ${r[ni] || "(none)"}`;
         flows.set(k, (flows.get(k) || 0) + 1);
       }
@@ -235,7 +243,7 @@ function sumTab(b){
       }
       if (other)
         h += `<div style="font-size:14px;margin:8px 0 0;color:var(--ink-2)">${other} ${other === 1 ? "row keeps" : "rows keep"} ` +
-             "the same category but change flags, status or the rule that decided it: see the changes tab.</div>";
+             "the same category. See the changes tab for the fields or rules that differ.</div>";
     }
   }
   // Everything the engine put in its summary, verbatim. Nested values (rule
@@ -257,7 +265,7 @@ function sumTab(b){
   return h;
 }
 function csvTab(csv){
-  const L = csv.replace(/\r/g,"").trim().split("\n").map(csvSplit);
+  const L = flCsvRows(csv);
   return '<div class="scroll"><table class="rows generic"><thead><tr>' +
     L[0].map(c=>`<th>${esc(c)}</th>`).join("") + "</tr></thead><tbody>" +
     L.slice(1).map(r=>"<tr>"+r.map(c=>`<td>${esc(c)}</td>`).join("")+"</tr>").join("") +
@@ -292,6 +300,7 @@ function logTab(b){
   // locale/mapping options are forwarded to /impact, so the copyable command
   // must carry them too — otherwise a German/EU run won't reproduce.
   if (R.map) c += " --map " + fname(R.map);
+  if (R.inputSafeText) c += " --input-safe-text";
   if (R.dayfirst) c += " --dayfirst";
   if (R.decimal) c += ` --decimal ${shq(R.decimal)}`;
   if (R.thousands) c += ` --thousands ${shq(R.thousands)}`;
@@ -321,15 +330,6 @@ function setTabs(list){
     };
     T.appendChild(bt); P.appendChild(d);
   });
-}
-function csvSplit(line){
-  const out = []; let cur = "", q = false;
-  for (const ch of line){
-    if (ch === '"'){ q = !q; continue; }
-    if (ch === "," && !q){ out.push(cur); cur = ""; continue; }
-    cur += ch;
-  }
-  out.push(cur); return out;
 }
 function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 gate();

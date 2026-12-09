@@ -27,11 +27,11 @@ A: Start with [install.md](install.md) then [workflows.md](workflows.md).
 ## 💡 General
 
 **Q: How does FinLang decide which rule wins?**  
-A: Rules are evaluated **top‑to‑bottom**. When multiple rules match, **the last matching rule wins** for assignable fields such as `category` and `memo`.  
+A: Rules are evaluated **top‑to‑bottom**. The last matching rule to assign a field decides its value. Files supplied with `--rules` run first, followed by the packs in `--include-pack` order.
 `flags` are always **append‑only**, so multiple rules can add tags.
 
 **Q: Are rules case‑sensitive?**  
-A: No. Field names and string comparisons are **case‑insensitive**, except when explicitly quoted regex patterns are used.
+A: No. Field names and text comparisons are **case‑insensitive**. Quoted `~` patterns use `*` as a wildcard and preserve spaces inside the quotes.
 
 **Q: What happens if a rule has a syntax error?**  
 A: The parser will exit immediately with an error message identifying the rule and line number. Use `--strict-parse` during development to catch errors early.
@@ -254,6 +254,10 @@ finlang --input data.csv --output out.csv --rules rules.fin --fail-threshold 0.0
 **Note:** This was fixed in v0.6.4.post2. Earlier versions (v0.6.4, v0.6.4.post1) incorrectly returned exit code 0.
 
 ---
+
+## How do I apply rules to a previous FinLang export?
+
+For a new file intended for another FinLang run, write it with `--output-text-format reversible`. Use `--input-safe-text` when rereading that spreadsheet-protected CSV with `finlang`. This decodes the leading apostrophe added to a name such as `+44 Taxi`. Leave the option off for the original bank CSV, where a leading apostrophe can be part of the real payee name. If an older export used the same spelling for two different payees, rerun from the bank original to distinguish them.
 
 ## 📚 Related Documentation
 

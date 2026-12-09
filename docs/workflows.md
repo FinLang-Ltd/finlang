@@ -50,8 +50,8 @@ finlang --input transactions.csv --output categorized.csv \
 ### What’s Happening
 
 - `transactions.csv` → raw bank export (**FinLang normalizes headers automatically**).
-- `my_rules.fin` → your personal ruleset (**highest precedence**).
-- `--include-pack retail,sanity` → adds baseline coverage & sanity checks.
+- `my_rules.fin` runs first.
+- `--include-pack retail,sanity` runs the retail pack next and the sanity pack last. A later matching rule can replace an earlier category or add flags.
 - `--audit audit.json --audit-mode lite` → logs changed cells for traceability (lite = only changed cells).
 - `--fastio` → speeds up CSV IO with PyArrow.
 
@@ -86,7 +86,7 @@ FinLang's Growth Loop converts **uncategorized** data into **new rules** using t
 
 **When to use:** Start of every growth loop cycle, or when processing new transaction data.
 
-Run FinLang as per the Daily Run example above. This produces `categorized.csv`.
+Run FinLang as in the Daily Run example above, adding `--output-text-format reversible` to produce `categorized.csv` for the next step.
 
 ### Step 2 — Discover Candidates
 
@@ -97,7 +97,7 @@ Identify frequently-occurring **uncategorized** counterparties and also export f
 > **Exclude-aware (v0.7.4):** Rows marked `exclude=True` are skipped by default — they are intentionally out of scope, not categorisation gaps. To include them (e.g., for audit or review), add `--include-excluded`.
 
 ```bash
-finlang-discover --input categorized.csv \
+finlang-discover --input categorized.csv --input-safe-text \
   --candidates candidates.csv \
   --all-candidates all_candidates.csv \
   --min-count 3 --strict-parse --encoding auto

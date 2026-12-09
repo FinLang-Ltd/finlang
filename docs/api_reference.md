@@ -104,6 +104,8 @@ rules; `rule_count` is always authoritative. Auth required (as `/process`).
 
 ### `POST /process`
 
+`/process`, `/discover`, `/impact` and `/reconcile` include input counts in `stats`. `rows_in` counts input records, including rejected records. `rows_dropped` counts records rejected for an invalid date, an invalid amount or extra CSV columns. `rows_malformed` counts the records with extra columns. Blank lines are skipped. `input_warnings` lists any mapping warnings.
+
 Categorise a transactions CSV. Multipart form upload.
 
 **Form fields:**
@@ -118,9 +120,11 @@ Categorise a transactions CSV. Multipart form upload.
 | `fastio` | bool | no | Use PyArrow IO |
 | `decimal` | string | no | Decimal separator (default `.`) |
 | `thousands` | string | no | Thousands separator |
-| `dayfirst` | bool | no | Parse dates as DD/MM |
+| `dayfirst` | bool | no | Month-first by default. `05/01/2026` means 1 May, or 5 January with `dayfirst=true`. Both settings read `2026-01-05` as 5 January. |
 | `encoding` | string | no | Input encoding (default `utf-8-sig`) |
-| `output_encoding` | string | no | Output encoding (default `utf-8`) |
+| `output_encoding` | string | no | Codec for the generated file (default `utf-8`). The API decodes it with that codec and preserves embedded line endings in `output_csv`. |
+| `output_text_format` | string | no | Choose `reversible` for a CSV you intend to re-import. Choose `legacy` to reproduce historical escaping. Omitting the field uses the CLI default. |
+| `input_safe_text` | bool | no | Set to true when rereading a FinLang CSV exported with spreadsheet-safe text. The default is false for raw bank files. |
 | `strict_parse` | bool | no | Fail fast on malformed CSV |
 | `fail_threshold` | float | no | Max drop rate (default `0.01`) |
 | `return_audit` | bool | no | Include audit log in response (default true) |
@@ -131,6 +135,7 @@ Categorise a transactions CSV. Multipart form upload.
 **Response 200:**
 ```json
 {
+  "output_safe_text": true,
   "output_csv": "date,counterparty,amount,...,category,flags\n2024-01-15,...",
   "audit": [{"row": 0, "rule": "GROCERIES: Tesco", "changes": {...}}],
   "verify_report": {"status": "PASS", "rows": 5, "mismatches": 0, ...},
@@ -138,6 +143,9 @@ Categorise a transactions CSV. Multipart form upload.
   "stats": {
     "rows_in": 5,
     "rows_out": 5,
+    "rows_dropped": 0,
+    "rows_malformed": 0,
+    "input_warnings": [],
     "audit_entries": 2,
     "duration_seconds": 0.0612,
     "exit_code": 0
@@ -173,15 +181,20 @@ Find uncategorised counterparties as candidates for new rules.
 | `include_excluded` | bool | no | Include `exclude=True` rows |
 | `return_all` | bool | no | Also return the all-candidates table |
 | `encoding`, `decimal`, `thousands`, `dayfirst` | various | no | Locale flags |
+| `input_safe_text` | bool | no | Set to true for spreadsheet-safe FinLang exports, including the default output from `/process`. |
 
 **Response 200:**
 ```json
 {
   "candidates_csv": "counterparty_fingerprint,example_counterparty_name,count,...",
   "all_candidates_csv": null,
-  "stderr": ""
+  "output_safe_text": true,
+  "stats": {"rows_in": 200, "rows_out": 199, "rows_dropped": 1, "rows_malformed": 0, "input_warnings": []},
+  "stderr": "-> Dropped 1 row(s) with invalid date/amount\n"
 }
 ```
+
+`rows_out` counts valid input rows before discovery groups, thresholds and exclusions. Both `/process` and `/discover` return `output_safe_text`. When reusing either CSV, pass that value as `input_safe_text` on the next request. Use `output_text_format=reversible` on the original process request to preserve literal leading apostrophes on re-import. Legacy exports can represent a literal leading apostrophe and a spreadsheet-protection prefix identically. The original process response includes a warning in `stderr` when it detects that ambiguity.
 
 ### `POST /suggest`
 
@@ -192,6 +205,7 @@ Generate draft `.fin` rules from discovery candidates.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `candidates_csv` | file | yes | Output from `/discover` |
+| `input_safe_text` | bool | no | Defaults to true for protected discovery exports. Set to false for unprotected candidate names. |
 | `existing_rules` | file | no | Existing `.fin` for dedup |
 | `emit_match` | string | no | `exact` \| `fuzzy` (default) |
 | `category` | string | no | Default category (default `Review`) |
@@ -228,7 +242,7 @@ optional self-contained HTML report, and the full audit trail.
 | `reconcile_date_format` | string | no | Explicit strftime format for the ML output's dates (e.g. `%d/%m/%Y`) — the ML file is another system's export and can use a different convention. Omitted: inferred from the ML date column. Validated against the actual data (unparseable format → HTTP 422); requires `reconcile_identity_fields` or `reconcile_key` (inert in positional mode → HTTP 422). Decision recorded in `summary.ml_date_convention`. |
 | `audit_mode` | string | no | Always `full` for `/reconcile`. Other values rejected with HTTP 400. |
 | `fastio` | bool | no | Use PyArrow IO |
-| `decimal`, `thousands`, `dayfirst`, `encoding`, `output_encoding`, `strict_parse`, `fail_threshold` | various | no | Same as `/process` |
+| `decimal`, `thousands`, `dayfirst`, `encoding`, `output_encoding`, `input_safe_text`, `strict_parse`, `fail_threshold` | various | no | Same as `/process` |
 
 **Query params:**
 
@@ -250,12 +264,17 @@ optional self-contained HTML report, and the full audit trail.
     "alignment_mode": "positional",
     "reconcile_fields": ["category"],
     "audit_entries_loaded": 15,
+    "audit_capped": false,
     "duration_seconds": 0.087
   },
   "mismatches_csv": "",
   "report_html": null,
   "audit": [{"row": 0, "rule": "...", "changes": {...}}, ...],
   "stats": {
+    "rows_in": 15,
+    "rows_dropped": 0,
+    "rows_malformed": 0,
+    "input_warnings": [],
     "duration_seconds": 0.0921,
     "exit_code": 0,
     "mismatches_found": false
@@ -280,6 +299,10 @@ optional self-contained HTML report, and the full audit trail.
   "report_html": "<!doctype html>...",
   "audit": [...],
   "stats": {
+    "rows_in": 15,
+    "rows_dropped": 0,
+    "rows_malformed": 0,
+    "input_warnings": [],
     "duration_seconds": 0.103,
     "exit_code": 3,
     "mismatches_found": true
@@ -319,7 +342,7 @@ Rule-change impact analysis: run the same input through a **baseline** (`rules`)
 | `map_file` | file | no | Custom header mapping JSON |
 | `include_pack` | string | one of `rules`/`include_pack` | Comma-separated bundled packs (baseline) |
 | `impact_html` | bool | no | Emit self-contained HTML report. Default: `false`. |
-| `fastio`, `decimal`, `thousands`, `dayfirst`, `encoding`, `strict_parse`, `fail_threshold` | various | no | Same as `/process` |
+| `fastio`, `decimal`, `thousands`, `dayfirst`, `encoding`, `input_safe_text`, `strict_parse`, `fail_threshold` | various | no | Same as `/process` |
 
 **Query params:**
 
@@ -343,9 +366,9 @@ Rule-change impact analysis: run the same input through a **baseline** (`rules`)
     "status": "REVIEW REQUIRED",
     "amount_note": "Indicative totals — float arithmetic, not accounting-grade."
   },
-  "changes_csv": "row_number,counterparty,amount,date,memo,old_category,new_category,...,change_class\n1,...,behavioural\n",
+  "changes_csv": "row_number,counterparty,amount,date,memo,old_category,new_category,old_flags,new_flags,old_status,new_status,old_rule,new_rule,change_class,old_memo,new_memo,old_exclude,new_exclude\n1,SHELL,-15,2026-01-05,,Energy,Utilities,,,,,Energy: Shell,Utilities: Shell,behavioural,,,False,False\n",
   "report_html": null,
-  "stats": {"duration_seconds": 0.04, "exit_code": 3, "behavioural_changes_found": true},
+  "stats": {"rows_in": 6, "rows_dropped": 0, "rows_malformed": 0, "input_warnings": [], "duration_seconds": 0.04, "exit_code": 3, "behavioural_changes_found": true},
   "stderr": ""
 }
 ```

@@ -154,8 +154,8 @@ def _plain_english(result: VerifyResult) -> str:
     structural, row_level = _split_structural(result)
     if result.success:
         verdict = (
-            f"<strong>All {rows} rows matched.</strong> No immutable field was "
-            f"altered, no row was lost, and no data moved between rows."
+            f"<strong>All {rows} rows matched.</strong> Both files have the same "
+            f"number of rows. Each pair agrees on date, amount and counterparty."
         )
     elif structural:
         # Structural failure: the files do not contain the same rows. Say
@@ -188,13 +188,13 @@ def _plain_english(result: VerifyResult) -> str:
 
     return f"""<section class="plain">
 <h2>What happened</h2>
-<p>FinLang read <strong>{rows} rows</strong> from
+<p>FinLang read <strong>{result.rows_in if result.rows_in is not None else rows} rows</strong> from
    <code>{html.escape(result.input_file)}</code> and wrote
    <code>{html.escape(result.output_file)}</code>.</p>
 <p>{_describe_dates(params)} {_describe_numbers(params)}</p>
 <p>{_describe_overrides(params)}</p>
-<p>The {immutable} of every row were fingerprinted with SHA-256 before
-   processing and again afterwards, then compared — in <code>{html.escape(result.mode)}</code>
+<p>FinLang reread the input and output files. The {immutable} of each paired row
+   were fingerprinted with SHA-256 and compared in <code>{html.escape(result.mode)}</code>
    mode, so {mode_text}.</p>
 <p class="verdict">{verdict}</p>
 </section>"""

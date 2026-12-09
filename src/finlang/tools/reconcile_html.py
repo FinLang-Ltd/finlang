@@ -207,7 +207,8 @@ def generate_html_report(result: ReconcileResult, output_path: str) -> None:
     if result.rows_compared > 0:
         match_rate = round(100.0 * result.matches / result.rows_compared, 2)
     else:
-        match_rate = 100.0
+        match_rate = None
+    rate_text = f"{match_rate}%" if match_rate is not None else "no paired rows"
 
     if result.mismatches > 0:
         mismatch_summary = (
@@ -236,6 +237,11 @@ def generate_html_report(result: ReconcileResult, output_path: str) -> None:
     # Orphans (SOL-104 key mode) — counts for the meta/banner, sections below.
     n_orphans_fl = len(result.orphans_finlang)
     n_orphans_ml = len(result.orphans_ml)
+    # The trail stopped at its entry limit: say so once here; every rule cell
+    # already reads "rule not recorded (audit limit)".
+    capped_meta = (' · <span style="color:#d34">audit trail capped: rules that ran '
+                   "after the limit are not recorded</span>"
+                   if result.audit_capped else "")
     orphan_meta = (f" · orphans: {n_orphans_fl} FinLang / {n_orphans_ml} ML"
                    if (n_orphans_fl or n_orphans_ml) else "")
     orphan_banner = (f' · <span style="color:#d34">{n_orphans_fl + n_orphans_ml} '
@@ -253,8 +259,8 @@ def generate_html_report(result: ReconcileResult, output_path: str) -> None:
     html_content = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>FinLang Reconciliation</title><style>{_CSS}</style></head><body>
 <h1>FinLang Reconciliation — <span class="meta">{finlang_file} ↔ {ml_file}</span></h1>
-<div class="meta">{timestamp} · {alignment} alignment · field: <code>{fields_str}</code> · finlang {__version__} · audit_entries_loaded={result.audit_entries_loaded}{orphan_meta}</div>
-<div class="{banner_class}"><strong>Status: {status_text}</strong> · {result.matches}/{result.rows_compared} match ({match_rate}%) · {mismatch_summary}{orphan_banner} · perfect_match=<code>{perfect_match_str}</code></div>
+<div class="meta">{timestamp} · {alignment} alignment · field: <code>{fields_str}</code> · finlang {__version__} · audit_entries_loaded={result.audit_entries_loaded}{capped_meta}{orphan_meta}</div>
+<div class="{banner_class}"><strong>Status: {status_text}</strong> · {result.matches}/{result.rows_compared} match ({rate_text}) · {mismatch_summary}{orphan_banner} · perfect_match=<code>{perfect_match_str}</code></div>
 <table>
 <thead><tr><th>#</th><th>Counterparty</th><th>ML says</th><th>FinLang says</th><th>Rule matched</th></tr></thead>
 <tbody>

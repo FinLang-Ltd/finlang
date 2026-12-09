@@ -25,7 +25,7 @@ against source at build time; regression-tested via the leak-detector
 test in test_impact.py).
 
 Diff semantics:
-  - Behavioural change  = any difference in (category, flags, status).
+  - Behavioural change  = any difference in category, flags, status, memo, or exclude.
     Flags compare by SET equality (space-separated tokens; the engine
     de-duplicates tokens and attaches no semantics to order).
     Behavioural changes drive exit code 3 — review required.
@@ -45,17 +45,23 @@ the CLI layer prints `format_summary`'s lines.
 import csv
 import hashlib
 import json
+import math
 import os
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from typing import NamedTuple, List, Dict, Any, Optional
 
 import pandas as pd
 
 from finlang import __version__
-from finlang.engine.finlang_engine import run_audit
+from finlang.engine.finlang_engine import parse_action, run_audit
+from finlang.utils.report_artifacts import managed_reports
+from finlang.tools.reconcile import index_audit_entries, _RowWriters
 
+
+IMPACT_ARTIFACTS = ("impact_report.json", "impact_report.html", "impact_changes.csv")
 
 _ENGINE_COLS = ["counterparty", "amount", "date", "memo",
                 "category", "flags", "status", "exclude"]
@@ -99,6 +105,29 @@ def _tokens(s: str) -> frozenset:
     return frozenset(str(s).split())
 
 
+def _changed_flags(before: pd.Series, after: pd.Series):
+    """Collect disputed tokens and counts only for distinct pairs of unequal strings."""
+    different = before != after
+    if not different.any():
+        return {}, []
+    pairs = pd.DataFrame({"before": before[different], "after": after[different]})
+    disputed = {}
+    gained, lost = Counter(), Counter()
+    for (old, new), positions in pairs.groupby(["before", "after"], sort=False).groups.items():
+        old_tokens, new_tokens = _tokens(old), _tokens(new)
+        if old_tokens == new_tokens:
+            continue
+        tokens = tuple(sorted(old_tokens ^ new_tokens))
+        disputed.update((i, tokens) for i in positions)
+        for token in new_tokens - old_tokens:
+            gained[token] += len(positions)
+        for token in old_tokens - new_tokens:
+            lost[token] += len(positions)
+    deltas = [{"flag": token, "rows_gained": gained[token], "rows_lost": lost[token]}
+              for token in sorted(gained.keys() | lost.keys())]
+    return disputed, deltas
+
+
 def _result_col(df: pd.DataFrame, name: str, n: int) -> pd.Series:
     """Engine-managed column as a clean positional string Series."""
     if name in df.columns:
@@ -106,21 +135,128 @@ def _result_col(df: pd.DataFrame, name: str, n: int) -> pd.Series:
     return pd.Series([""] * n, dtype=object)
 
 
-def _last_rule_by_row(audit_log: List[Dict[str, Any]], n: int) -> pd.Series:
-    """Per-row attribution: the LAST rule that fired on each row.
+def _writer_names(writers: Optional[_RowWriters]) -> Dict[str, str]:
+    """Use the same field and per-token writers as the comparison report."""
+    if writers is None:
+        return {}
+    names = {field: rule.name for field, rule in writers.fields.items()}
+    names.update((f"flags[{token}]", rule.name) for token, rule in writers.flags.items())
+    return names
 
-    Mirrors reconcile's audit-index semantics (later entries overwrite).
-    Rows no rule touched attribute as "".
-    """
-    rule_by_idx: Dict[int, str] = {}
-    for entry in audit_log:
-        if isinstance(entry, dict) and isinstance(entry.get("index"), int):
-            rule = entry.get("rule", "")
-            rule_by_idx[entry["index"]] = rule if isinstance(rule, str) else ""
-    if not rule_by_idx:
-        return pd.Series([""] * n, dtype=object)
-    return (pd.Series(rule_by_idx, dtype=object)
-            .reindex(range(n), fill_value=""))
+
+def _rule_cell(labels: List[str], names: Dict[str, str]) -> str:
+    if len(labels) == 1:
+        return names.get(labels[0], "")
+    return "; ".join(f"{label}: {names[label]}" for label in labels if label in names)
+
+
+def _scalar_operation(actions):
+    """Summarize a rule's actions on one text field after its last assignment."""
+    op, value = actions[0]
+    if op == "=":
+        for _, suffix in actions[1:]:
+            value = f"{value} {suffix}".strip()
+        return op, value, False
+    # The engine strips after every append. Blank suffixes after a nonempty
+    # append do nothing. A leading blank append can trim an existing input.
+    suffix = " ".join(text.rstrip() for _, text in actions if text.strip())
+    return op, suffix, not value.strip()
+
+
+def _scalar_programs(rules):
+    """For fields that can append in this comparison, group each rule's effective actions."""
+    programs = {}
+    appended = set()
+    for rule in rules:
+        actions = tuple(rule.get("set", ()))
+        if actions in programs:
+            continue
+        fields = {}
+        for action in actions:
+            field, op, value = parse_action(action)
+            if field not in ("category", "status", "memo"):
+                continue
+            if op == "=":
+                fields[field] = [(op, value)]  # replaces all earlier actions on this field
+            else:
+                appended.add(field)
+                fields.setdefault(field, []).append((op, value))
+        programs[actions] = fields
+    return appended, {key: {field: _scalar_operation(ops) for field, ops in fields.items() if field in appended}
+                      for key, fields in programs.items()}
+
+
+def _scalar_history(audit, programs):
+    """Keep the assignment and subsequent effective appends for each row and field."""
+    history = {}
+    for entry in audit:
+        fields = programs.get(tuple(entry.get("set", ())), {})
+        for field, (op, value, trim_first) in fields.items():
+            change = entry.get("changes", {}).get(field)
+            if op == "+=" and not change:
+                continue  # an append that left the value untouched contributed nothing
+            before = (change or {}).get("old") or ""
+            part = (entry["rule"], op, value, trim_first and before != before.strip())
+            row = history.setdefault(entry["index"], {})
+            if op == "=":
+                row[field] = [part]
+            else:
+                row.setdefault(field, []).append(part)
+    return history
+
+
+def _different_contributors(old, new, value_changed):
+    """Discard identical contributions anywhere in the ordered assignment/append history."""
+    left = old if value_changed else [part[0] for part in old]
+    right = new if value_changed else [part[0] for part in new]
+    if left == right:
+        return "", ""
+    before, after = [], []
+    for tag, i, j, k, m in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+        if tag != "equal":
+            before.extend(part[0] for part in old[i:j])
+            after.extend(part[0] for part in new[k:m])
+    return ", ".join(dict.fromkeys(before)), ", ".join(dict.fromkeys(after))
+
+
+def _row_attribution(audit_a, audit_b, field_changes, disputed_flags, behavioural, rules):
+    """Explain changed outcomes; for equal outcomes compare the writers by name."""
+    writers_a, _ = index_audit_entries(audit_a)
+    writers_b, _ = index_audit_entries(audit_b)
+    appended, programs = _scalar_programs(rules)
+    history_a = _scalar_history(audit_a, programs) if appended else {}
+    history_b = _scalar_history(audit_b, programs) if appended else {}
+    n = len(behavioural)
+    old_rules, new_rules = [""] * n, [""] * n
+    attribution_only = pd.Series(False, index=range(n))
+    for i in writers_a.keys() | writers_b.keys():
+        old = _writer_names(writers_a.get(i))
+        new = _writer_names(writers_b.get(i))
+        changed_writers = set()
+        for field in appended:
+            old.pop(field, None)
+            new.pop(field, None)
+            before, after = _different_contributors(
+                history_a.get(i, {}).get(field, []), history_b.get(i, {}).get(field, []),
+                field_changes[field].iat[i])
+            if before:
+                old[field] = before
+            if after:
+                new[field] = after
+            if before or after:
+                changed_writers.add(field)
+        if behavioural.iat[i]:
+            labels = [field for field, changes in field_changes.items() if changes.iat[i]]
+            labels.extend(f"flags[{token}]" for token in disputed_flags.get(i, ()))
+        else:
+            changed_writers.update(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
+            if not changed_writers:
+                continue
+            labels = sorted(changed_writers)
+            attribution_only.iat[i] = True
+        old_rules[i] = _rule_cell(labels, old)
+        new_rules[i] = _rule_cell(labels, new)
+    return old_rules, new_rules, attribution_only
 
 
 def _rule_match_counts(audit_log: List[Dict[str, Any]]) -> Counter:
@@ -140,6 +276,42 @@ def _rule_names(rules: List[Dict[str, Any]]) -> List[str]:
 # Orchestrator
 # ---------------------------------------------------------------------------
 
+def _distinguish_rule_names(baseline, candidate):
+    """Assign occurrence numbers only to names repeated within either rulebook."""
+    counts = Counter(_rule_names(baseline)) | Counter(_rule_names(candidate))
+    reserved = set(counts)
+    labels = {}
+    for name, count in counts.items():
+        if count < 2:
+            continue
+        for ordinal in range(1, count + 1):
+            label = f"{name} [#{ordinal}]"
+            while label in reserved:
+                label += "#"
+            reserved.add(label)
+            labels[name, ordinal] = label
+    if not labels:
+        return baseline, candidate, {}
+    definitions = {}
+    for rules in (baseline, candidate):
+        for rule, name in zip(rules, _rule_names(rules)):
+            signature = (tuple(rule.get("match", ())), tuple(rule.get("set", ())))
+            definitions.setdefault(name, set()).add(signature)
+    # Exact copies have the same human explanation. Their match counts still
+    # retain distinct identities so a single report row cannot exceed its cohort.
+    display = {label: name for (name, _), label in labels.items() if len(definitions[name]) == 1}
+
+    def identify(rules):
+        seen = Counter()
+        result = []
+        for rule, name in zip(rules, _rule_names(rules)):
+            seen[name] += 1
+            result.append({**rule, "name": labels.get((name, seen[name]), name)})
+        return result
+
+    return identify(baseline), identify(candidate), display
+
+
 def _sha256_of_rules_text(path: Optional[str]) -> str:
     """SHA-256 of the rule TEXT in a (combined) rules file.
 
@@ -154,7 +326,8 @@ def _sha256_of_rules_text(path: Optional[str]) -> str:
     if not path or not os.path.exists(str(path)):
         return ""
     try:
-        text = open(path, "r", encoding="utf-8-sig").read()
+        with open(path, "r", encoding="utf-8-sig") as stream:
+            text = stream.read()
     except OSError:
         return ""
     kept = [
@@ -165,6 +338,8 @@ def _sha256_of_rules_text(path: Optional[str]) -> str:
     return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
 
 
+@managed_reports(IMPACT_ARTIFACTS, ("input_file", "baseline_rules_file", "candidate_rules_file",
+                                   "baseline_hash_source", "candidate_hash_source"))
 def run_impact(
     df: pd.DataFrame,
     baseline_rules: List[Dict[str, Any]],
@@ -200,9 +375,10 @@ def run_impact(
         when `behavioural_changed > 0`, else 0.
     """
     t0 = time.perf_counter()
+    baseline_rules, candidate_rules, display_names = _distinguish_rule_names(baseline_rules, candidate_rules)
     n = len(df)
     engine_cols = [c for c in _ENGINE_COLS if c in df.columns]
-    base_frame = df[engine_cols].copy()
+    base_frame = df[engine_cols].reset_index(drop=True)  # Audit indices refer to row positions.
 
     # Attribution must stay complete for the per-rule deltas: raise the
     # audit ceiling to worst-case firings (every rule on every row).
@@ -221,23 +397,31 @@ def run_impact(
     fl_a, fl_b = _result_col(df_a, "flags", n), _result_col(df_b, "flags", n)
     st_a, st_b = _result_col(df_a, "status", n), _result_col(df_b, "status", n)
 
+    memo_a, memo_b = _result_col(df_a, "memo", n), _result_col(df_b, "memo", n)
+    # An absent exclude marker leaves the row included, just like explicit False.
+    no_exclusions = pd.Series(False, index=base_frame.index)
+    ex_a = df_a.get("exclude", no_exclusions).reset_index(drop=True)
+    ex_b = df_b.get("exclude", no_exclusions).reset_index(drop=True)
+    disputed_flags, flag_deltas = _changed_flags(fl_a, fl_b)
+
     cat_changed = cat_a != cat_b
-    status_changed = st_a != st_b
-    # Flags: fast path on raw inequality, set-equality only where raw differs.
-    flags_changed = fl_a != fl_b
-    if flags_changed.any():
-        diff_idx = flags_changed[flags_changed].index
-        flags_changed.loc[diff_idx] = (
-            fl_a.loc[diff_idx].map(_tokens) != fl_b.loc[diff_idx].map(_tokens))
+    field_changes = {"category": cat_changed, "status": st_a != st_b,
+                     "memo": memo_a != memo_b, "exclude": ex_a != ex_b}
+    behavioural = cat_changed | field_changes["status"] | field_changes["memo"] | field_changes["exclude"]
+    if disputed_flags:
+        behavioural.loc[list(disputed_flags)] = True
 
-    behavioural = cat_changed | flags_changed | status_changed
+    def explanations(audit):
+        if not display_names:
+            return audit
+        return [{**entry, "rule": display_names.get(entry["rule"], entry["rule"])}
+                if "rule" in entry else entry for entry in audit]
 
-    rule_a = _last_rule_by_row(audit_a, n)
-    rule_b = _last_rule_by_row(audit_b, n)
-    attribution_only = (~behavioural) & (rule_a != rule_b)
+    rule_a, rule_b, attribution_only = _row_attribution(
+        explanations(audit_a), explanations(audit_b), field_changes, disputed_flags, behavioural, baseline_rules + candidate_rules)
 
     amounts = pd.to_numeric(
-        df["amount"], errors="coerce").fillna(0.0).abs().reset_index(drop=True) \
+        df["amount"], errors="coerce").astype("float64").fillna(0.0).abs().reset_index(drop=True) \
         if "amount" in df.columns else pd.Series([0.0] * n)
 
     # Transition matrix: category-changed rows, indicative absolute amounts.
@@ -257,6 +441,8 @@ def run_impact(
             ascending=[False, True, True])
         for rec in grouped.to_dict("records"):
             rec["rows"] = int(rec["rows"])
+            if not math.isfinite(rec["indicative_amount"]):
+                raise ValueError("Impact transition volume exceeds the supported numeric range")
             rec["indicative_amount"] = round(float(rec["indicative_amount"]), 2)
             transitions.append(rec)
 
@@ -275,18 +461,6 @@ def run_impact(
             "rule": name, "matches_baseline": ma, "matches_candidate": mb,
             "delta": mb - ma, "presence": presence,
         })
-
-    # Flag deltas: per token, rows gained/lost (set-membership, both sides).
-    sets_a, sets_b = fl_a.map(_tokens), fl_b.map(_tokens)
-    all_flags = sorted(set().union(*sets_a, *sets_b)) if n else []
-    flag_deltas: List[dict] = []
-    for tok in all_flags:
-        has_a = sets_a.map(lambda s, t=tok: t in s)
-        has_b = sets_b.map(lambda s, t=tok: t in s)
-        gained, lost = int((~has_a & has_b).sum()), int((has_a & ~has_b).sum())
-        if gained or lost:
-            flag_deltas.append(
-                {"flag": tok, "rows_gained": gained, "rows_lost": lost})
 
     # Status deltas: per value, row counts both sides.
     vc_a, vc_b = st_a.value_counts(), st_b.value_counts()
@@ -316,6 +490,8 @@ def run_impact(
             "old_status": st_a, "new_status": st_b,
             "old_rule": rule_a, "new_rule": rule_b,
             "change_class": change_class,
+            "old_memo": memo_a, "new_memo": memo_b,
+            "old_exclude": ex_a, "new_exclude": ex_b,
         })
         changed_rows = ctx[changed_mask].to_dict("records")
 
@@ -342,7 +518,6 @@ def run_impact(
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-        _write_report_json(result, output_dir)
         if result.changed_rows:
             _write_changes_csv(result, output_dir)
         if emit_html:
@@ -352,6 +527,7 @@ def run_impact(
             generate_html_report(
                 result, os.path.join(output_dir, "impact_report.html")
             )
+        _write_report_json(result, output_dir)
 
     return result
 
@@ -364,6 +540,7 @@ _CHANGES_CSV_COLUMNS = [
     "row_number", "counterparty", "amount", "date", "memo",
     "old_category", "new_category", "old_flags", "new_flags",
     "old_status", "new_status", "old_rule", "new_rule", "change_class",
+    "old_memo", "new_memo", "old_exclude", "new_exclude",
 ]
 
 

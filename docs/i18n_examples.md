@@ -23,9 +23,9 @@ FinLang supports locale-specific date and number formats for global datasets.
 
 ### 🇺🇸 United States
 ```bash
-# (No flags needed; this is the default)
+finlang --thousands ","
 ```
-**Why:** US exports use `MM/DD/YYYY` and `.` decimal with `,` thousands — FinLang’s default assumptions. Day-first is not used.
+**Why:** Month-first dates and a decimal point are the defaults. Set `--thousands ","` when the export groups digits, for example a debit of `"1,234.56"` in a comma-delimited CSV.
 
 ---
 
@@ -41,7 +41,7 @@ finlang --dayfirst
 ```bash
 finlang --decimal "," --thousands "." --dayfirst --encoding auto
 ```
-**Why:** EU exports commonly use `,` decimal, `.` thousands, and `DD.MM.YYYY` or ISO `YYYY-MM-DD`. The parser often infers day‑first from dots, but adding `--dayfirst` is **explicit and deterministic** across files.
+**Why:** EU exports commonly use `,` decimal, `.` thousands, and `DD.MM.YYYY` or ISO `YYYY-MM-DD`. Use `--dayfirst` for local day-first dates. ISO dates keep their calendar date under either setting.
 
 ---
 

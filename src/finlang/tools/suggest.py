@@ -27,6 +27,11 @@ import csv
 import os
 import re
 import sys
+from pathlib import Path
+
+from finlang.engine.finlang_engine import _wildcard_to_regex, parse_action, parse_condition
+from finlang.utils.output_paths import require_distinct_outputs
+from finlang.utils.safe_text import decode_safe_value
 # Import Set for type hinting the optimized de-duplication structure.
 from typing import Dict, List, Optional, Tuple, Set
 
@@ -34,7 +39,7 @@ from typing import Dict, List, Optional, Tuple, Set
 # Header mapping / CSV read (BOM-safe, case-insensitive)
 # ---------------------------------------------------------------------
 
-def _read_candidates(path: str) -> List[Dict[str, str]]:
+def _read_candidates(path: str, *, safe_input: bool = True) -> List[Dict[str, str]]:
     """
     Read a candidates CSV coming from discover.py.
     """
@@ -79,9 +84,10 @@ def _read_candidates(path: str) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     for r in rows:
         # Safely access data using the original column names identified in key_cols
+        example = (r.get(key_cols["example_name"]) or "").strip()
         out.append({
             "fingerprint":   (r.get(key_cols["fingerprint"]) or "").strip(),
-            "example_name":  (r.get(key_cols["example_name"]) or "").strip(),
+            "example_name":  decode_safe_value(example) if safe_input else example,
             # Handle potential absence of optional columns gracefully
             "count":         (r.get(key_cols["count"]) or "").strip() if key_cols.get("count") else "",
             "last_seen":     (r.get(key_cols["last_seen"]) or "").strip() if key_cols.get("last_seen") else "",
@@ -150,63 +156,38 @@ def _escape_quotes(s: str, quote_char: str = '"') -> str:
 # Existing rules de-dupe (supports fuzzy and exact styles)
 # ---------------------------------------------------------------------
 
-# Regression Fix (RC1): Ensure regexes support both single (') and double (") quotes.
-# (Robustness v3): Added re.DOTALL for resilience against multiline formatting.
-_FUZZY_RE = re.compile(r'counterparty\s*~\s*[\'"](.*?)[\'"]', re.IGNORECASE | re.DOTALL)
-_EXACT_RE = re.compile(r'counterparty\s*==\s*[\'"](.*?)[\'"]', re.IGNORECASE | re.DOTALL)
-
 def _load_existing_patterns(rules_path: Optional[str]) -> Tuple[List[str], List[str]]:
-    if not rules_path or not os.path.exists(rules_path):
+    """Only unconditional category rules prove that an entire merchant is covered."""
+    if not rules_path:
         return [], []
-    try:
-        # Ensure BOM-safe reading
-        with open(rules_path, "r", encoding="utf-8-sig") as f:
-            text = f.read()
-    except Exception as e:
-        print(f"Warning: Could not read existing rules file {rules_path}: {e}", file=sys.stderr)
-        return [], []
-        
-    # Extract patterns using the updated regexes
-    return (
-        _FUZZY_RE.findall(text),
-        _EXACT_RE.findall(text),
-    )
+    from finlang.cli.run_finlang import parse_fin_rules
+
+    fuzzy, exact = [], []
+    for rule in parse_fin_rules(rules_path):
+        if len(rule["match"]) != 1:
+            continue
+        if not any(field == "category" and op == "=" and value
+                   for field, op, value in map(parse_action, rule["set"])):
+            continue
+        field, op, value = parse_condition(rule["match"][0])
+        if field == "counterparty":
+            (exact if op == "==" else fuzzy).append(value.lower())
+    return fuzzy, exact
+
 
 def _already_covered_fuzzy(pattern: str, existing_fuzzy: List[str]) -> bool:
-    """Check if the proposed fuzzy pattern is already covered."""
-    if pattern in existing_fuzzy:
-        return True
-    # Rough containment check to avoid near-duplicates
-    p_core = pattern.strip("*")
-    if not p_core:
-        return False
-    for p in existing_fuzzy:
-        core = p.strip("*")
-        if core and (core in pattern or p_core in p):
-            return True
-    return False
+    """A proposed *token* is covered by an existing unrestricted substring of it."""
+    token = pattern.strip("*").lower()
+    return any(old == "*" or (old.startswith("*") and old.endswith("*")
+                              and old[1:-1] in token) for old in existing_fuzzy)
 
-# (Optimization v3): Updated signature to accept pre-computed exact_set.
+
 def _already_covered_exact(name: str, existing_exact_set: Set[str], existing_fuzzy: List[str]) -> bool:
-    """Check if the proposed exact name is already covered by exact or fuzzy rules."""
-    # (RC1a Semantic Fix & Optimization): Case-insensitive check using the pre-computed set.
     name_lower = name.lower()
-    if name_lower in existing_exact_set:
-        return True
-    
-    # Also consider if existing fuzzy patterns already cover this exact name.
-    # This is a heuristic check for de-duplication purposes.
-    for fuzzy_pattern in existing_fuzzy:
-        # Basic wildcard simulation: if the core of the fuzzy pattern is in the name.
-        core = fuzzy_pattern.strip("*").lower()
-        if core and core in name_lower:
-            # Heuristic match: assume existing fuzzy rule covers this specific example.
-            return True
-    return False
+    return name_lower in existing_exact_set or any(
+        re.fullmatch(_wildcard_to_regex(pattern), name_lower) for pattern in existing_fuzzy
+    )
 
-# ---------------------------------------------------------------------
-# Rule generation
-# ---------------------------------------------------------------------
 
 def _build_meta(count: str, last_seen: str, sample_amount: str) -> str:
     bits = []
@@ -324,6 +305,7 @@ def main() -> int:
     ap.add_argument("--input", required=True, help="Path to candidates.csv from discover.py")
     ap.add_argument("--output", required=True, help="Path to write/append draft_rules.fin")
     ap.add_argument("--rules", help="Existing rules.fin to avoid duplicate patterns")
+    ap.add_argument("--no-input-safe-text", action="store_true", help="Candidate CSV has raw text, without spreadsheet protection.")
     ap.add_argument("--category", default="Review", help='Default category to set (default: "Review")')
     ap.add_argument("--prefix", default="SUGGEST", help='Rule name prefix (default: "SUGGEST")')
     ap.add_argument("--emit-match", choices=["fuzzy", "exact"], default="fuzzy",
@@ -347,33 +329,38 @@ def main() -> int:
         return 0 if '--help' in sys.argv else 1
 
     try:
-        cands = _read_candidates(args.input)
+        require_distinct_outputs([args.input, args.rules if args.overwrite else None], [args.output])
+    except (ValueError, OSError) as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        cands = _read_candidates(args.input, safe_input=not args.no_input_safe_text)
     except SystemExit as e:
         print(e, file=sys.stderr)
         return 1
 
-    if not cands:
-        print("No candidates found in input file. Nothing to write.")
-        return 0
-    
     # (RC1a Robustness): Calculate metrics before generation for accurate reporting
     total_cands = len(cands)
     valid_cands_count = len([c for c in cands if c.get("fingerprint", "") and c.get("example_name", "")])
     skipped_count = total_cands - valid_cands_count
 
-    blocks = generate_rules(
-        cands=cands,
-        prefix=args.prefix,
-        default_category=args.category,
-        existing_rules_file=args.rules,
-        emit_match=args.emit_match,
-        quote_char=args.quote_style,
-    )
+    try:
+        blocks = generate_rules(cands, args.prefix, args.category, args.rules, args.emit_match, args.quote_style)
+    except (KeyError, ValueError, OSError, TypeError) as exc:
+        print(f"FATAL: Could not use the existing rules: {exc}", file=sys.stderr)
+        return 1
 
     if skipped_count > 0:
         print(f"Note: Skipped {skipped_count} row(s) missing fingerprints or example names.")
 
     if not blocks:
+        if args.overwrite and Path(args.output).exists():
+            try:
+                Path(args.output).write_text("", encoding="utf-8")
+            except OSError as exc:
+                print(f"FATAL: Could not clear the previous draft: {exc}", file=sys.stderr)
+                return 1
         if valid_cands_count == 0:
              print("No valid candidates found after filtering. Nothing to write.")
         else:

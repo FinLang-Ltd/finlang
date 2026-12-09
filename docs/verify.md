@@ -3,9 +3,21 @@
 > **Status:** Production
 > **Last verified:** v0.9.2
 
-FinLang's `--verify` and `--verify-full` flags produce a SHA-256 fingerprint of every transaction's immutable fields — date, amount, counterparty — before and after engine processing, and emit a JSON report plus optional proof CSV showing whether any immutable field was modified, any row was lost, or cross-row contamination occurred. **It is the integrity primitive**: an evidence artefact that can be presented in an audit, regulatory challenge, or model-risk review to show that the categorisation layer did not silently corrupt the underlying data.
+Use `--verify` or `--verify-full` to check the row count and compare the date, amount and counterparty at each position in the original bank CSV and the processed CSV. Two payments with identical values in those three fields have the same fingerprint. With `--verify-output-dir`, you can retain the JSON report and the CSV evidence for review.
+
+Verification rereads the original bank CSV with the importer's header map. The bundled map treats `posted_date` as `date`. A custom `--map` supplies the aliases for both steps. For separate debit and credit columns, Verify reads the original text and calculates the net independently of the importer. A blank leg contributes zero. An unreadable entry such as `N/A` fails verification even if the output contains zero or the amount from the other leg.
+
+For example, when `posted_date` is `2026-01-05`, both date-order settings expect 5 January. If the output says 1 May, full verification identifies the row and the changed date.
 
 ---
+
+Verify rereads both files after processing. Its matching unit is a row in file order, identified by date, amount and counterparty. Two payments with identical values for all three fields are indistinguishable to Verify.
+
+Both modes compare all significant decimal places in the source amount. For example, 18.2300 matches 18.23, while 18.231 differs from 18.234. A missing immutable column or an unreadable source amount cannot establish a valid match. The bank payee is compared after its documented control-character cleanup. An export can add a protective apostrophe; a literal apostrophe in the raw payee remains significant.
+
+When reusing an output directory, the next verification replaces the previous run’s Verify files. The JSON includes the input count, output count and the number of paired rows checked.
+
+Only one job can write to a report directory at a time. Concurrent jobs can use separate directories. The operating system releases the lock when the writer exits. Leave the small `.finlang-reports.lock` file in place between runs.
 
 ## 🎯 Quick Navigation
 
@@ -83,7 +95,7 @@ FinLang's `--verify` and `--verify-full` flags produce a SHA-256 fingerprint of 
    └──────────┘ └──────────┘ └──────────┘
 ```
 
-The **snapshot-then-compare pattern** — fingerprint the immutable fields before and after the engine, demand they match — is the load-bearing design. If the engine mutates `date`, `amount`, or `counterparty`, `--verify` is designed to catch it.
+Verify compares normalized source fields with their counterparts in the saved output. If the engine mutates `date`, `amount`, or `counterparty`, `--verify` is designed to catch it.
 
 ---
 
@@ -125,7 +137,7 @@ Exit code: **0**.
 | 2026-01-16 | -87500.50 | SHELL UK LTD | Fuel card settlement | Energy & Commodities | | 7e3f9d… | 7e3f9d… | PASS |
 | … | … | … | … | … | … | … | … | PASS |
 
-Every row PASS, fingerprints identical before vs after the engine ran. **The categorisation columns (`category`, `flags`) are populated by the engine** — those fields are mutable by design — but the immutable fields they were derived from are byte-identical. **That's the evidence**: the engine ran its rules without touching the underlying transaction data.
+Every row PASS, fingerprints identical before vs after the engine ran. **The categorisation columns (`category`, `flags`) are populated by the engine** — those fields are mutable by design — and the normalized immutable fields match. **That's the evidence**: the engine ran its rules without touching the underlying transaction data.
 
 ### What FAIL Looks Like (Conceptual)
 
@@ -187,7 +199,7 @@ the run in plain English before any table:
 > **No locale overrides were supplied.**
 > The **date, amount and counterparty** of every row were fingerprinted with
 > SHA-256 before processing and again afterwards, then compared.
-> **All 58 rows matched.** No immutable field was altered, no row was lost.
+> **All 58 rows matched.** Both files have the same number of rows. Each pair agrees on date, amount and counterparty.
 
 When locale flags *were* given, they are named (`--dayfirst`, `--decimal`, …)
 rather than left implicit — silence and "defaults applied" are not the same
@@ -225,7 +237,7 @@ Exit code 3 was introduced in v0.7.7 alongside `--verify`. It is FinLang's share
 
 ## 🚧 Limitations
 
-- **Immutable-fields scope.** The fingerprint covers `date`, `amount`, `counterparty`. Categorisation fields (`category`, `flags`, `memo`) are deliberately excluded — the engine modifies those, so they will differ between input and output. If you need to verify that `memo` survived unchanged, the field comparison in `--verify-full` will catch a mutation, but the fingerprint itself does not include it.
+- **Immutable-fields scope.** The fingerprint covers `date`, `amount`, `counterparty`. Categorisation fields (`category`, `flags`, `memo`) are deliberately excluded — the engine modifies those, so they will differ between input and output.
 - **Row-count mismatch is a hard failure.** If `len(input_rows) != len(output_rows)`, verification fails with a row-count-mismatch reason. Intentional: the engine should not lose or duplicate rows.
 - **Locale dependency.** Verification re-applies the locale flags to normalise input fingerprints. Different locale flags between engine and verify produce false negatives. Keep flags identical end-to-end.
 - **No tampering protection on the artefacts themselves.** `verify_report.json` and `verify_proof.csv` are plain files. **Cryptographic signing of the artefacts is out of scope** — that's a downstream tooling decision (cosign, sigstore, GPG can sign without changes to FinLang).

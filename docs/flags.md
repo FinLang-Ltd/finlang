@@ -4,7 +4,7 @@
 > **Last verified:** v0.9.2
 
 This page defines the **single source of truth** for CLI flags and their **expected input formats**.
-All definitions verified against the v0.9.2 codebase (November 2026): every flag in `finlang --help` is listed here, and `--rules`, the only flag whose behaviour changed since v0.9.1, matches its help text.
+These definitions cover the 0.9.3 candidate.
 
 ---
 
@@ -13,8 +13,10 @@ All definitions verified against the v0.9.2 codebase (November 2026): every flag
 | Flag | Canonical Input | Meaning | Notes |
 |-----|------------------|--------|------|
 | `--since-date` | **ISO 8601** `YYYY-MM-DD` (e.g., `2025-01-01`) | Filter records with `date >= since_date` | Implemented only for `finlang-discover`. |
-| `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | Use for UK-style `01/12/2025`. Redundant for `DD.MM.YYYY` / `YYYY-MM-DD`. |
+| `--dayfirst` | *(boolean switch)* | Interpret ambiguous dates as **DD/MM/YYYY** | `05/01/2026` means 1 May by default or 5 January with this switch. ISO dates keep their calendar date in either mode. |
 | `--date-format` | e.g., `"%d/%m/%Y"` | Explicit parser for custom formats | Overrides ambiguity. Prefer ISO when possible. |
+
+Six-digit dates use `MMDDYY` by default and `DDMMYY` with `--dayfirst`. An English weekday such as `Mon` or `Monday,` can precede the date in either mode. With an explicit format, include the weekday directive if the input contains one, for example `%a %d/%m/%Y` for `Mon 05/01/2026`.
 
 **Locale guidance:** One locale per run. See **[i18n Examples](i18n_examples.md)** for regional recipes.
 
@@ -27,6 +29,8 @@ All definitions verified against the v0.9.2 codebase (November 2026): every flag
 | `--decimal` | `.` or `,` | Decimal character | EU often uses `,` (comma). |
 | `--thousands` | `,` `.` `'` or space (`' '`) | Thousands separator | Switzerland commonly uses **apostrophe `'`**. |
 | `--encoding` | `utf-8-sig` *(default)*, `auto`, `utf-8`, `latin-1`, … | CSV text encoding | `auto` safely detects UTF-8 / Latin-1 in most cases. |
+| `--input-safe-text` | boolean | Read a spreadsheet-protected FinLang export | Categorise reads raw bank text by default. Discover normally reads protected output. Use `--no-input-safe-text` for raw Discover input. |
+| `--output-text-format` | `legacy` (default) or `reversible` | Select how spreadsheet-protected text is written | Use `reversible` when saving an export for another FinLang run. |
 | `--output-encoding` | `utf-8` *(default)* or any valid codec | Output CSV encoding | Use when downstream tools require a specific codec. |
 | `--verify` | *(flag, no value)* | Fast SHA-256 integrity check | Post-engine fingerprint comparison on immutable fields. See [verify.md](verify.md). |
 | `--verify-full` | *(flag, no value)* | Full integrity check | Fingerprint + field-by-field comparison. See [verify.md](verify.md). |
@@ -118,9 +122,9 @@ Rule-change impact analysis: the same input runs through the baseline (`--rules`
 **Exit codes for impact analysis:**
 - `0` — no behavioural changes (attribution-only changes may exist; reported, never gating)
 - `2` — validation error (missing `--impact-output-dir`, combined with `--reconcile` or `--verify`, `--impact-output-dir` without `--impact-rules`, `--impact-html` without `--impact-rules`)
-- `3` — behavioural changes detected (any difference in category, flags, or status) — review required
+- `3` — behavioural changes detected (a difference in category, flags, status, memo or the exclusion marker) — review required
 
-Behavioural change = category/flags/status differ. Attribution-only change = same outcome via a different rule (rename, shadow) — reported in the summary and `impact_changes.csv`, never drives the exit code. Indicative amount totals use float arithmetic, not accounting-grade decimals — the disclaimer appears in the CLI summary itself.
+Behavioural change = category, flags, status, memo or the exclusion marker differs. Attribution-only change = same outcome via a different rule (rename, shadow) — reported in the summary and `impact_changes.csv`, never drives the exit code. Indicative amount totals use float arithmetic, not accounting-grade decimals — the disclaimer appears in the CLI summary itself.
 
 ---
 
@@ -153,6 +157,7 @@ Behavioural change = category/flags/status differ. Attribution-only change = sam
 | `--prefix` | String | Add label prefix |
 | `--rules` | Path | De-dupe against existing rules |
 | `--append` / `--overwrite` | switches | File write mode |
+| `--no-input-safe-text` | boolean | Suggest reads literal names from an unprotected candidate file. Its default accepts the protected output of Discover. |
 | `--quote-style` | `"` \| `'` | Quote character used in suggested rules output. |
 
 ---

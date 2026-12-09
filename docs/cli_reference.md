@@ -42,7 +42,13 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 
 > **Required after mapping/synthesis:** `date`, `amount`, `counterparty`. If missing, FinLang exits with a fatal error.
 
-> **Rule precedence:** **Last matching rule wins** for each transaction (by design for deterministic overrides).
+> FinLang runs all `--rules` files first, then the bundled packs in `--include-pack` order. The last matching rule to assign a category decides that category. Flag additions accumulate.
+
+FinLang reads each payment independently. With month-first selected, `13/01/2026` counts as an invalid date. With day-first selected, it means 13 January. A clock time, a year alone or a month without a day is incomplete. Invalid dates count toward `--fail-threshold`.
+
+When upgrading from 0.9.2, set `--dayfirst` for UK-style bank files. Older runs could infer day-first from the first payment. In 0.9.3, sorting the file cannot change how a payment date is read.
+
+An English weekday can precede a date, as in `Monday, 2026-01-05` or `Mon 05/01/2026`. The date numbers follow the selected order. Six digits use `MMDDYY` by default or `DDMMYY` with `--dayfirst`. For example, `050126` means 1 May or 5 January 2026 respectively. An explicit `--date-format` applies to the whole cell, including a weekday when present.
 
 ### Flags
 
@@ -53,7 +59,7 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 | `--output PATH`          | Output CSV after rule processing. (Must be writeable).       |
 | `--rules PATH [PATH ...]` | Load one or more `.fin` files in command-line order. You can repeat the flag. On v0.9.1 and earlier, list all paths after a single `--rules`. |
 | `--include-pack LIST`    | Comma-separated built-in packs to include (e.g., `retail,sanity`). See [Rule Packs](#rule-packs-quick-reference). |
-| `--map PATH`             | Custom header mapping JSON (replaces bundled map; no merge). |
+| `--map PATH`             | Custom header mapping JSON for import and verification. Replaces the bundled map. |
 | `--audit PATH`           | Write audit JSON (diff of changed cells).                    |
 | `--audit-mode MODE`      | Verbosity: `none` (fastest), `lite` (default — logs changed fields only), or `full` (includes match conditions and set actions). |
 | `--fastio`               | Use PyArrow for IO (20–40% faster).                          |
@@ -61,9 +67,11 @@ FinLang expects the following **canonical columns** after mapping/synthesis. You
 | `--strict-parse`         | Fail fast on malformed CSV / schema issues.                  |
 | `--decimal CH`           | Decimal separator for numbers (e.g., `,`).                   |
 | `--thousands CH`         | Thousands/grouping separator (e.g., `.`, space, NBSP `\u00A0`, thin NBSP `\u202F`). |
-| `--dayfirst`             | Parse dates as `DD/MM/...` instead of `MM/DD/...`.           |
+| `--dayfirst`             | Use day-first input dates. `05/01/2026` means 1 May by default or 5 January with this switch. ISO dates keep their calendar date in either mode. |
 | `--encoding NAME`        | Input file encoding (e.g., `utf-8`, `latin-1`, or `auto`).   |
-| `--date-format STR`      | Explicit strptime format for dates (e.g., `%Y-%m-%d`).       |
+| `--date-format STR`      | Explicit strptime format for the input (e.g., `%d%m%y`). Takes precedence over `--dayfirst`.       |
+| `--input-safe-text` | Decode spreadsheet protection on a FinLang export before applying rules. Leave off for an original bank file. |
+| `--output-text-format legacy\|reversible` | The default `legacy` keeps historical CSV bytes. Choose `reversible` for files that FinLang can read back with `--input-safe-text`, including literal apostrophes before formula prefixes. |
 | `--output-encoding NAME` | Output encoding (default UTF-8).                             |
 | `--timings`              | Print basic step timings to STDERR.                          |
 | `--fail-threshold F`     | Abort if drop-rate > `F` (fraction `0.0–1.0`).               |
@@ -96,6 +104,7 @@ Scan a processed CSV to find frequently-occurring, **uncategorized** counterpart
 | `--min-count N`                          | Minimum occurrences to include (default sensible). |
 | `--min-amount A`                         | Minimum absolute amount filter (optional).         |
 | `--top-k N`                              | Limit to top-N by frequency/weight (optional).     |
+| `--input-safe-text` / `--no-input-safe-text` | Discover normally reads a protected FinLang export. Select `--no-input-safe-text` for raw or unprotected CSV text. |
 | `--since-date YYYY-MM-DD`                | Only consider rows on/after this date.             |
 | `--include-excluded`                     | Include `exclude=True` rows in discovery (default: skip them). |
 | `--encoding NAME`                        | Input encoding or `auto`.                          |
@@ -212,8 +221,8 @@ finlang --input transactions.csv --output categorized.csv \
 **What's happening**
 
 * `transactions.csv` → raw bank export (headers mapped to canonical fields)
-* `my_rules.fin` → your personal ruleset (**last matching rule wins**)
-* `--include-pack retail,sanity` → baseline coverage + sanity checks
+* `my_rules.fin` → your personal ruleset runs first
+* `--include-pack retail,sanity` → these packs run afterwards and can replace categories set by your rules
 * `--audit audit.json --audit-mode lite` → logs changed cells (lite = changed cells only)
 * `--fastio` → faster IO with PyArrow
 
@@ -243,7 +252,7 @@ finlang-suggest --input candidates.csv --output draft_rules.fin \
 
 ### CI Validation with Fail Threshold
 
-Use `--fail-threshold` to abort processing if too many rows are dropped during normalization:
+The CLI reports how many transactions had an unreadable date or amount, including in headless mode. Blank lines do not count as transactions. Use `--fail-threshold` to set the fraction of rejected transactions that can be tolerated:
 
 ```bash
 # Fail if more than 5% of rows are dropped
@@ -254,7 +263,7 @@ finlang --input data.csv --output clean.csv --rules rules.fin \
 echo "Exit code: $?"
 ```
 
-> **Note:** When `--strict-parse` is enabled, the threshold is forced to `0.0` (any dropped row is fatal).
+> **Note:** The drop rate includes records with extra CSV columns and records with an invalid date or amount. With `--strict-parse`, a single rejected record stops the run. Short records can omit trailing optional fields.
 
 This is useful in CI/CD pipelines to catch data quality issues early.
 
@@ -263,7 +272,7 @@ This is useful in CI/CD pipelines to catch data quality issues early.
 ## 7) FAQ
 
 **Q: Which rule takes precedence?**
-A: The **last matching rule wins** for a transaction (deterministic override model). See `docs/rule_language.md`.
+A: Each matching rule applies its own actions. For a category assignment, the last matching rule to set that field wins. A later flag addition can leave the category intact. See `docs/rule_language.md`.
 
 **Q: What exit codes does FinLang return?**
 A: `0` = success, `1` = runtime error (e.g., file not found, unexpected exception during rule execution, invalid rule syntax, row-count mismatch on `--reconcile`, missing reconcile field), `2` = configuration/validation failure (e.g., `--fail-threshold` exceeded, `--strict-parse` error, missing required columns, invalid `--decimal`/`--thousands` values, no valid rules found, `--reconcile` without `--audit-mode full`, `--reconcile-html` without `--reconcile-output-dir`), `3` = post-engine check failure (`--verify` or `--verify-full` detected data mismatch, OR `--reconcile` detected categorisation disagreement).
@@ -299,3 +308,7 @@ A: Usually no. The bundled map covers most UK/EU banks. See `docs/mapping_guide.
 * `docs/api.md` — HTTP API wrapper over these CLI entry points (base install since v0.9.0)
 * `docs/workbench.md` — the Workbench local browser UI (`finlang-ui`) over the same entry points
 * `docs/api_reference.md` — full API endpoint reference
+
+### Output and evidence files
+
+Use different paths for the bank file, rules, external comparison, categorised CSV and audit. FinLang checks for overlapping files before writing, including hard links and names reserved for reports. The active default bank map and selected bundled rule packs are inputs too. When loaded from a ZIP, the backing archive is protected. A rerun replaces its own report files in the selected directory. On Windows, a locked CSV or audit can be saved under an alternate name. FinLang prints that name to stderr and uses it for the current comparison.

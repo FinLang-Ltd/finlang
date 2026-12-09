@@ -35,13 +35,13 @@ This table shows which fields can be used in `match:` conditions and `set:` acti
 | Field | Source | Can Match? | Can Set? | Match Operators | Set Operators | Notes |
 |-------|--------|------------|----------|-----------------|---------------|-------|
 | `date` | Input CSV | ❌ No | ❌ No | — | — | Read-only. Not matchable in current grammar. |
-| `amount` | Input CSV | ✅ Yes | ❌ No | `==`, `in` | — | Read-only. Use `in` for ranges (e.g., `amount in -100..-10`). |
+| `amount` | Input CSV | ✅ Yes | ❌ No | `==`, `in`, `~` | — | Use `==` for numeric equality and `in` for an inclusive numeric range. `~` matches the normalized amount as text, so its spelling can differ from the bank CSV. |
 | `counterparty` | Input CSV | ✅ Yes | ❌ No | `==`, `~` | — | Read-only. Use `~` for wildcards (e.g., `counterparty ~ "*TESCO*"`). |
 | `memo` | Input CSV | ✅ Yes | ✅ Yes | `==`, `~` | `=`, `+=` | Free text field. |
 | `category` | Engine | ✅ Yes | ✅ Yes | `==`, `~` | `=`, `+=` | Primary output field. Last matching rule wins. |
 | `flags` | Engine | ✅ Yes | ✅ Yes (`+=` only) | `==`, `~` | `+=` only | Append-only. Direct assignment (`=`) not allowed. Flag values must be single tokens (no whitespace); use underscores or camelCase (e.g. `Large_Tx`, `LargeTx`). |
 | `status` | Engine | ✅ Yes | ✅ Yes | `==`, `~` | `=`, `+=` | User-defined workflow state. |
-| `exclude` | Engine | ❌ No | ✅ Yes | — | `=` | Boolean marker. Set via `exclude` or `exclude = true/false`. Mutable — later rules can override. No automatic row filtering. |
+| `exclude` | Engine | ❌ No | ✅ Yes | — | `=` | Boolean marker. Set via `exclude` or `exclude = true/false`. Mutable — later rules can override. The existing spelling `exclude = no` also clears the marker. No automatic row filtering. |
 
 **Set operators** (for `set:` actions on settable fields):
 - `=` — direct assignment (e.g., `category = "Groceries"`)
@@ -93,7 +93,9 @@ rule "Flag all groceries" {
 
 ## 🔹 Rule Structure
 
-A FinLang `.fin` file is a deterministic set of rules, each with two blocks:
+FinLang validates the complete rule file before processing transactions. Each rule needs both a condition and an action. Comments beginning with `#` or `//` end at the newline. Inside quoted text, comment markers and braces are literal characters.
+
+Write the two blocks in this order. `match:` must come before `set:`. FinLang rejects a reversed rule before processing any transactions.
 - `match:` → defines which transactions the rule applies to
 - `set:` → defines what to change when the rule applies
 
