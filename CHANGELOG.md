@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.9.3] - 2026-12-09
+
+### Fixed
+
+- Compare and Test a change identify the rules behind differing fields. Test a change includes memo updates and exclusions.
+- The importer preserves bank text and reads dates consistently across row order and date-order settings for ISO input. Rejected records are counted. Verify checks mapped fields and the original debit and credit text.
+- Report tools protect the input file and clear stale results. Workbench exports support reversible text escaping.
+
+### Upgrade notes
+
+- Write `match:` before `set:` and double-quote patterns with an apostrophe, such as `"*MCDONALD'S*"`. Invalid rule files stop the run with exit code 2.
+- Select day-first for UK bank files. Banking Pack v1.0 customers need the corrected 101-rule download.
+- See the [full release notes](docs/release_notes/release_notes_v0_9_3.md) for rule-file examples, API changes and pack updates.
+
 ## [0.9.2] - 2026-11-18
 
 ### Changed
