@@ -14,6 +14,7 @@ It is a fourth surface over the **same engine** as the CLI, the Python call, and
 **I want to…**
 - [Get it running](#-setup) → one command
 - [Do a first run](#-categorise-a-file) → files, checks, results
+- [Choose how rows are paired](#choose-how-rows-are-paired) → category comparison, row order, duplicate transactions
 - [Build and check rules](#-rules) → plain-English read-back
 - [Find gaps or test a change](#-the-other-screens) → growth loop and impact
 - [Understand the local-only design](#-local-by-design) → what leaves your machine (nothing)
@@ -44,7 +45,7 @@ Your default browser opens at `http://127.0.0.1:8484/ui/`. If a tab doesn't appe
 
 1. **Your file** — drop a CSV on the drop zone or choose it. Any columns, any order; it needs date, amount and counterparty to be findable (memo optional). Choose the input date order here. Month-first reads `05/01/2026` as 1 May. Day-first reads it as 5 January. Both settings read `2026-01-05` as 5 January, wherever it appears in the file. Open *Number format, encoding and column mapping* for the other import settings. Select *Read a spreadsheet-safe FinLang export* when uploading an earlier protected FinLang export. Categorise writes reversible text escaping so a later import can distinguish a literal leading apostrophe from spreadsheet protection. The results banner shows how many transactions were dropped for extra CSV columns or an invalid date or amount and any warning about a missing memo mapping.
 2. **Rules** — a `.fin` file from your computer, a bundled starter pack, or your draft from the Rules screen. For the draft, the screen names its rules before you run, and Run waits until it has named them successfully: if the check fails or gets no answer within 30 seconds, it says why and offers Retry preview; if the engine refuses the draft, it gives the engine's reason and a link to the Rules screen. If the draft is changed in another tab, it is checked again once the editing pauses. A run sends exactly the draft it names.
-3. **Checks** — the audit trail (`full` by default — it is what puts the deciding rule on every row), **Verify** (fast fingerprint or full field-by-field, with an HTML report), and **Compare with another system** — reconcile against a model-output CSV, every disagreement explained. *How rows are paired* sets the alignment: **row by row** (the default: row 1 against row 1, so both files need the same rows in the same order; columns can be in any order), **row by row, checking each pair is the same transaction** (`--reconcile-identity-fields`: stops if the named columns differ on any row), or **match on key columns** (`--reconcile-key`: any row order, row counts can differ, rows only one file has are listed separately). Their file needs a `category` column, plus any columns you check or match on, under the same names. See [reconciliation.md](reconciliation.md). Each check is a switch; its options open when it is on.
+3. **Checks** — the audit trail (`full` by default — it is what puts the deciding rule on every row), **Verify** (fast fingerprint or full field-by-field, with an HTML report), and **Compare with another system** — reconcile against another system's categories, with the reason behind each disagreement. Each check is a switch; its options open when it is on. Compare's **How rows are paired** choice is explained [below](#choose-how-rows-are-paired).
 
 **Results** land in tabs:
 
@@ -59,6 +60,28 @@ Your default browser opens at `http://127.0.0.1:8484/ui/`. If a tab doesn't appe
 The rows tab formats amounts directly from the CSV text. The banner counts all flagged rows. It credits flags to a rule only when the audit records a flag change on every flagged row.
 
 A verify or reconcile *finding* is reported in the banner as the product working, not as an error — the run still completes and the reports say exactly what was found. When you compared with another system, the rows table gains an **Other system** column showing their category wherever it differs, and the banner counts rows with no match in their file and rows only their file has (the reconcile tab lists both). If every date in their file could be read either way, the banner says which convention the engine assumed and where to set it. If the comparison stops — for example the identity check finds the rows in a different order — your categorised rows are still shown, with the reason.
+
+---
+
+## Choose how rows are paired
+
+**All three options compare categories. They differ in how they pair transactions before that comparison.**
+
+| Option | How rows are paired | Check before comparing categories | Row counts |
+|---|---|---|---|
+| **Row by row** (default) | Row 1 with row 1, row 2 with row 2 | None: the same transactions in the same order are assumed. Dates, amounts and counterparties are not checked. | Must be equal |
+| **Row by row, checking each pair is the same transaction** | Still row 1 with row 1, row 2 with row 2 | Your chosen columns must match at every position, or the comparison stops. Rows are not rearranged. | Must be equal |
+| **Match on key columns** | Finds the matching values in your chosen columns anywhere in the other file | The chosen values must identify a unique row within each file. Transactions present in only one file are listed separately. | Can differ |
+
+**Example with `date,amount,counterparty`:** FinLang row 1 is Tesco, £50, Groceries; the other system's row 1 is M&S, £85, Groceries. Basic row-by-row comparison can report category agreement. Checking each pair stops because amount and counterparty differ. Key matching searches for the corresponding Tesco transaction elsewhere in the other file.
+
+- **Required columns:** the other system's CSV needs `category` in every option. Checking each pair and key matching also need every chosen column in both files.
+- **Configurable columns:** the Workbench starts with `date,amount,counterparty` when you select either of those two options. You can change the list. These columns identify or check a pair; `category` is what gets compared afterwards.
+- **Column order:** never matters. Headers are matched by name, ignoring case. Amounts compare as numbers, dates as dates, and text ignoring case and surrounding whitespace.
+
+**Two Tesco transactions for the same amount on the same day?** With `date,amount,counterparty` as the key, either file containing both transactions stops the entire comparison with a duplicate-key error, even if both files contain both transactions. Add a distinguishing column, such as a shared transaction ID or `memo` if the memos differ and match across files. A key must be unique within each file, and a blank key value stops the comparison too. If no shared column distinguishes the transactions, key matching cannot pair them uniquely.
+
+For CLI equivalents, date-format handling and more examples, see [Reconciliation: choose how rows are paired](reconciliation.md#choose-how-rows-are-paired).
 
 ---
 
