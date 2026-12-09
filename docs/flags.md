@@ -1,10 +1,10 @@
 # 🚩 FinLang Flags & Canonical Formats
 > **Applies to:** FinLang v0.7+
 > **Status:** Active
-> **Last verified:** v0.9.2
+> **Last verified:** v0.9.3
 
 This page defines the **single source of truth** for CLI flags and their **expected input formats**.
-These definitions cover the 0.9.3 candidate.
+These definitions cover FinLang 0.9.3.
 
 ---
 
@@ -75,7 +75,7 @@ Six-digit dates use `MMDDYY` by default and `DDMMYY` with `--dayfirst`. An Engli
 
 | Flag | Canonical Input | Meaning | Notes |
 |-----|------------------|--------|------|
-| `--version` | — | Print the installed version (e.g. `FinLang 0.9.2`) and exit | Processes nothing. |
+| `--version` | — | Print the installed version (e.g. `FinLang 0.9.3`) and exit | Processes nothing. |
 | `--rules` | Path(s) to `.fin` file(s) | Load user rules in command-line order | You can repeat the flag. On v0.9.1 and earlier, use a single flag with all paths. |
 | `--include-pack` | Comma list (e.g., `retail,sanity`) | Include bundled rule packs | Optional. |
 | `--map` | Path to header map JSON | Apply canonical field mapping | Defaults to built-in map if omitted. |
@@ -193,13 +193,13 @@ finlang-suggest --input cand.csv --output draft_rules.fin   --emit-match exact -
 
 ## 🧪 Audit Reference
 Cross-verified against **Independent Technical Audit (Nov 9, 2025)**.
-All flags validated in FinLang v0.9.2.
+The CLI reference lists options for FinLang v0.9.3.
 
 ---
 
-## ⚠️ Known Issues (v0.9.2)
+## ⚠️ Known Issues (v0.9.3)
 
-- None
+- The amount reader removes the configured thousands separator wherever it occurs. Check the separator against the bank’s export before processing.
 
 ---
 

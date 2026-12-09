@@ -1,7 +1,7 @@
 # 🛡 Integrity Verification
 > **Applies to:** FinLang v0.7.7+
 > **Status:** Production
-> **Last verified:** v0.9.2
+> **Last verified:** v0.9.3
 
 Use `--verify` or `--verify-full` to check the row count and compare the date, amount and counterparty at each position in the original bank CSV and the processed CSV. Two payments with identical values in those three fields have the same fingerprint. With `--verify-output-dir`, you can retain the JSON report and the CSV evidence for review.
 
@@ -237,6 +237,7 @@ Exit code 3 was introduced in v0.7.7 alongside `--verify`. It is FinLang's share
 
 ## 🚧 Limitations
 
+- **Date interpretation.** Verify and the importer use the same date parser. A date that both interpret incorrectly can pass verification. Check the bank’s date convention when selecting day-first.
 - **Immutable-fields scope.** The fingerprint covers `date`, `amount`, `counterparty`. Categorisation fields (`category`, `flags`, `memo`) are deliberately excluded — the engine modifies those, so they will differ between input and output.
 - **Row-count mismatch is a hard failure.** If `len(input_rows) != len(output_rows)`, verification fails with a row-count-mismatch reason. Intentional: the engine should not lose or duplicate rows.
 - **Locale dependency.** Verification re-applies the locale flags to normalise input fingerprints. Different locale flags between engine and verify produce false negatives. Keep flags identical end-to-end.
